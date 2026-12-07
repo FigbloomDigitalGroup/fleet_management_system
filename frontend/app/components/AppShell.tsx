@@ -24,6 +24,11 @@ import AlertToastStack from "./AlertToast";
 import AgentChatWidget from "./AgentChatWidget";
 import SessionExpiredModal from "./SessionExpiredModal";
 import FleetSwitcher from "./FleetSwitcher";
+import FigbloomBar from "./FigbloomBar";
+import FigbloomCompanyLink from "./FigbloomCompanyLink";
+import { useFigbloomSettings } from "./useFigbloomSettings";
+import { BAR_HEIGHT } from "../lib/figbloomPortal";
+import { sessionPool } from "../lib/figbloomSignIn";
 
 // The portals' shell: one flat menu with every page of the role's area,
 // always visible on computers (lg and up). On phones and tablets the same
@@ -86,11 +91,11 @@ export function useAppShell() {
 // Shown on every page while Figbloom staff view a customer fleet read-only:
 // whose fleet, that nothing can be changed, and the way back.
 export const SUPPORT_BANNER_HEIGHT = "2.5rem";
-function SupportBanner({ companyName, onExit }: { companyName: string; onExit: () => void }) {
+function SupportBanner({ companyName, onExit, top = "0px" }: { companyName: string; onExit: () => void; top?: string }) {
   return (
     <div
       role="status"
-      style={{ height: SUPPORT_BANNER_HEIGHT }}
+      style={{ height: SUPPORT_BANNER_HEIGHT, top }}
       className="fixed inset-x-0 top-0 z-[60] flex items-center gap-2 bg-amber-400 px-3 text-xs font-medium text-amber-950 shadow print:hidden sm:gap-3 sm:px-4 sm:text-sm"
     >
       <FiEye className="shrink-0" size={16} />
@@ -199,8 +204,16 @@ export default function AppShell({ children, portal }: { children: ReactNode; po
       ? "Figbloom staff account"
       : roleLabel(user?.role, user?.adminAccess);
   const headerCompany = isPlatform ? "All customer fleets" : (companyName ?? support?.companyName ?? null);
-  const banner = support && <SupportBanner companyName={companyName || support.companyName} onExit={exitSupportView} />;
-  const bannerPad = support ? { paddingTop: SUPPORT_BANNER_HEIGHT } : undefined;
+  // The Figbloom bar (FIGBLOOM_BAR on the API): across the top of the company and admin areas, above the menu, for
+  // customers' sessions. Not in Figbloom staff's area or a support view (the portal never had their session). Its 48
+  // pixels are kept from the first paint; the menu, the support banner and the pages fit in the space under it, so
+  // nothing (the menu's Log out at its foot, say) is cut off.
+  const figbloom = useFigbloomSettings();
+  const showBar = !!figbloom?.bar && !isPlatform && !supportView && sessionPool(typeof window === "undefined" ? null : localStorage.getItem("accessToken")) !== "staff";
+  const barTop = showBar ? BAR_HEIGHT : "0px";
+  const topOffset = support ? `calc(${barTop} + ${SUPPORT_BANNER_HEIGHT})` : barTop;
+  const banner = support && <SupportBanner companyName={companyName || support.companyName} onExit={exitSupportView} top={barTop} />;
+  const bannerPad = support || showBar ? { paddingTop: topOffset } : undefined;
   const shellValue = useMemo(
     () => ({ nav, alertCount, unreadMessages, companyName, roleName }),
     [nav, alertCount, unreadMessages, companyName, roleName]
@@ -266,6 +279,13 @@ export default function AppShell({ children, portal }: { children: ReactNode; po
               <AgentChatWidget hidden={drawerOpen} hideOnPhone={isMap} />
             )}
           </div>
+          {showBar && figbloom && (
+            <div className="fixed inset-x-0 top-0 print:hidden" style={{ height: BAR_HEIGHT, zIndex: 35 }}>
+              <FigbloomBar portalUrl={figbloom.portalUrl} />
+            </div>
+          )}
+          {/* ?figbloom_company= from the portal or the bar: open that company (components/FigbloomCompanyLink.tsx) */}
+          {!isPlatform && <FigbloomCompanyLink />}
           {banner}
 
           {drawerOpen && (
@@ -279,8 +299,8 @@ export default function AppShell({ children, portal }: { children: ReactNode; po
             className={`fixed bottom-0 left-0 z-50 flex w-72 max-w-[85vw] shrink-0 flex-col bg-teal-950 pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] text-white transition-transform print:hidden lg:static lg:z-auto lg:w-60 lg:translate-x-0 lg:pb-0 lg:pl-0 ${
               drawerOpen ? "translate-x-0" : "-translate-x-full"
             }`}
-            // below the support banner when it opens over the page on phones
-            style={{ top: support ? SUPPORT_BANNER_HEIGHT : 0 }}
+            // below the Figbloom bar and the support banner when it opens over the page on phones
+            style={{ top: topOffset }}
           >
             <div className="flex items-center gap-2 border-b border-teal-900 px-4 py-3 pt-[max(0.75rem,env(safe-area-inset-top))] lg:pt-3">
               <BrandIcon variant="light" className="h-5 w-5 shrink-0" />

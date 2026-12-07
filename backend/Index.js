@@ -33,6 +33,7 @@ import { sweepMaintenanceReminders } from "./controllers/maintenanceController.j
 import { purgeExpiredLocationData } from "./controllers/settingsCompanyController.js";
 import { purgeExpiredRecords } from "./lib/cleanup.js";
 import { runPlatformSync } from "./lib/platform/sync.js";
+import { checkTenantLinkIndex } from "./lib/platform/store.js";
 
 
 import cors from "cors";
@@ -130,6 +131,8 @@ async function connectDatabase() {
   try {
     await prisma.$queryRaw`SELECT 1`;
     console.log("PostgreSQL connected");
+    // the ERP portal's one-company-per-platform-company index (a warning only; never stops the start)
+    await checkTenantLinkIndex(prisma);
   } catch (err) {
     // Prisma puts the database's own reason in meta, not always the message.
     const reason = err.meta?.driverAdapterError?.cause;

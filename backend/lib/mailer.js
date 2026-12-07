@@ -195,3 +195,21 @@ export function sendInvitationEmail(to, { companyName, roleTitle, invitedByName,
     text: `${invitedByName ? `${invitedByName} has invited you` : "You have been invited"} to join ${companyName} on FIGBLOOM FLEET${roleTitle ? ` as ${roleTitle.toLowerCase()}` : ""}. Accept (link valid ${validDays} days, once): ${inviteLink}${isDriver ? ` Then install the driver app: ${app}` : ""}`,
   });
 }
+
+// Figbloom switched Fleet on for a company (platform.module.enabled; lib/platform/moduleEnabled.js) and this person is
+// one of its admins. They already have a Figbloom account: a link to sign in with it, never a password to choose.
+export function sendAddedToFleetEmail(to, { fullName, companyName, isOwner }) {
+  const login = `${frontendUrl()}/login`;
+  const what = isOwner ? "as its owner" : "as an admin";
+  return send({
+    to,
+    subject: `You've been added to ${companyName} in Figbloom Fleet`,
+    heading: `Hello${fullName ? `, ${fullName}` : ""}`,
+    paragraphs: [
+      `You've been added to <strong>${escapeHtml(companyName)}</strong> in Figbloom Fleet ${what}.`,
+      "Sign in with your Figbloom account: the same email and password you use for other Figbloom products.",
+    ],
+    button: { label: "Open Figbloom Fleet", href: login },
+    text: `You've been added to ${companyName} in Figbloom Fleet ${what}. Sign in with your Figbloom account: ${login}`,
+  });
+}

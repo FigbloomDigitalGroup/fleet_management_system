@@ -6,6 +6,9 @@ import { CognitoError, POOLS, cognito, cognitoSignInEnabled, poolConfig } from "
 import { finishSignIn } from "./authController.js";
 import { readConfirmEmailToken } from "../lib/emailConfirm.js";
 import { FigbloomAccountError, figbloomAccounts, sendAccountError } from "../lib/figbloomAccounts.js";
+import { enqueueUserMembersSafely } from "../lib/platform/members.js";
+import { readSwitchRequest, switchTarget } from "../lib/figbloomPortal.js";
+import jwt from "jsonwebtoken";
 
 // POST /api/auth/cognito/exchange { pool, code, codeVerifier, redirectUri }
 // (ERP/FLEET_COGNITO_CONTRACT.md section 2): the web dashboard's callback page
@@ -56,7 +59,10 @@ async function customerUser(claims) {
         "email_in_use"
       );
     }
-    return prisma.user.update({ where: { id: byEmail.id }, data: { identitySub: claims.sub }, select: USER_FIELDS });
+    const linked = await prisma.user.update({ where: { id: byEmail.id }, data: { identitySub: claims.sub }, select: USER_FIELDS });
+    // linked to Figbloom just now: every company they are in, for the ERP portal (PLATFORM_MEMBERS)
+    await enqueueUserMembersSafely(prisma, linked.id);
+    return linked;
   }
 
   try {
@@ -92,6 +98,18 @@ async function staffUser(claims) {
   throw new CognitoError("This Figbloom staff account has no access to Fleet's staff area.", 403, "not_fleet_staff");
 }
 
+// The user of the session the dashboard sends along (Authorization), if its access token is still valid; null otherwise.
+function currentSessionUser(req) {
+  const header = req.headers?.authorization;
+  if (!header?.startsWith("Bearer ")) return null;
+  try {
+    const decoded = jwt.verify(header.slice(7), process.env.JWT_SECRET);
+    return decoded?.typ ? null : String(decoded.id);
+  } catch {
+    return null;
+  }
+}
+
 export async function cognitoExchange(req, res) {
   if (!cognitoSignInEnabled()) return refuse(res, 404, "cognito_off", "Figbloom sign-in isn't switched on here.");
   const input = readBody(req.body);
@@ -102,8 +120,21 @@ export async function cognitoExchange(req, res) {
     return refuse(res, 503, "cognito_not_configured", "Figbloom sign-in isn't set up here yet.");
   }
 
+  // an account switch (the ERP portal is signed in as another account; lib/figbloomPortal.js): only an existing Fleet
+  // user who can get in replaces the session, never a new or newly linked one; any refusal is a 409 and the dashboard
+  // keeps the session it has
+  const switchRequest = input.pool === "customers" ? readSwitchRequest(req.body?.switch) : null;
+  if (req.body?.switch !== undefined && !switchRequest) return res.status(400).json({ error: "switch is not valid" });
+
   try {
     const claims = await cognito.signIn(config, input);
+    if (switchRequest) {
+      const target = await switchTarget(prisma, { claims, currentUserId: currentSessionUser(req), request: switchRequest });
+      if (target.refused) {
+        return res.status(409).json({ code: "account_switch_refused", reason: target.refused, error: "Fleet stays signed in as it is." });
+      }
+      return await finishSignIn(res, target.user, { app: "web", via: "customers", companyId: target.companyId });
+    }
     const user = input.pool === "staff" ? await staffUser(claims) : await customerUser(claims);
     const { identitySub: _i, staffIdentitySub: _s, ...person } = user;
     return await finishSignIn(res, person, { app: "web", via: input.pool, companyId: req.body.companyId });

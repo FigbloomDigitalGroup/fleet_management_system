@@ -907,6 +907,8 @@ model PlatformSyncQueue {
   companyId     String?
   version       Int       @default(1)
   attempts      Int       @default(0)
+  // times it waited for something else (a member report for a company not on the platform yet); not attempts
+  waits         Int       @default(0)
   nextAttemptAt DateTime  @default(now())
   lockedUntil   DateTime?
   lastError     String?
@@ -921,6 +923,12 @@ model PlatformSyncQueue {
 // the platform's own id for it. lastDecisionAt (organisations) is the
 // decided_at of the last decision applied, so an older one arriving late is
 // not applied over a newer one.
+// kind "tenant": localId is a Company.id, platformId the platform company (tenant) id. A partial unique index,
+// "PlatformLink_tenant_platformId_key" ON ("platformId") WHERE kind = 'tenant' AND "platformId" IS NOT NULL (migration
+// 20261207100000_portal_stage1; Prisma can't express a partial index, so `prisma migrate dev` may offer to drop it:
+// don't), keeps one Fleet company per platform company. The API warns at start when it is missing
+// (lib/platform/store.js checkTenantLinkIndex). kind "platform_setup": a company set up from the platform (platform.module.enabled), never
+// registered by Fleet's own outbox.
 model PlatformLink {
   kind           String
   localId        String

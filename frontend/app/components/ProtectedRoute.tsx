@@ -6,6 +6,7 @@ import { useAuth } from "../context/AuthContext";
 import { Role } from "../types/auth";
 import FullPageLoading from "./FullPageLoading";
 import { redirectPathForRole } from "../lib/roleRedirect";
+import { signInFromHere } from "../lib/figbloomPortal";
 
 interface ProtectedRouteProps {
   children: ReactNode;
@@ -21,8 +22,10 @@ export default function ProtectedRoute({ children, allowedRoles }: ProtectedRout
 
     if (!user) {
       // Signing out navigates by itself. Otherwise (an old bookmark, a link
-      // opened while signed out) come back here after signing in.
-      if (!signedOut) router.push(`/login?next=${encodeURIComponent(`${window.location.pathname}${window.location.search}`)}`);
+      // opened while signed out) come back here after signing in: by itself
+      // through Figbloom for a link from Figbloom (lib/figbloomPortal.ts),
+      // else through /login.
+      if (!signedOut) void signInFromHere(router.push);
       return;
     }
 

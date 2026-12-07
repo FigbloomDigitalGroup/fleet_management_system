@@ -571,3 +571,51 @@ main .space-y-4 > :not([hidden]) ~ :not([hidden]) {
         min-width: 0;
     }
 }
+
+/* The Figbloom bar (components/FigbloomBar.tsx, ERP PORTAL_CONTRACT.md 5.4): its 48 pixels from the first paint. Until
+   the portal's script has drawn it (and forever, if it can't load), its children show: "Figbloom home" and Sign out. */
+figbloom-bar {
+  display: block;
+  height: var(--figbloom-bar-height, 48px);
+}
+figbloom-bar:not(:defined) {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0 1rem;
+  background: #042f2e;
+  color: #ffffff;
+  font-size: 13px;
+}
+figbloom-bar:not(:defined) a,
+figbloom-bar:not(:defined) button {
+  color: inherit;
+  text-decoration: underline;
+}
+/* Fleet's own notice when it couldn't switch to the portal's account (under the bar, above the page) */
+.figbloom-account-notice {
+  position: fixed;
+  top: calc(var(--figbloom-bar-height, 48px) + 0.5rem);
+  right: 1rem;
+  left: 1rem;
+  z-index: 60;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  max-width: 34rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid #fdba74;
+  border-radius: 0.5rem;
+  background: #fff7ed;
+  color: #7c2d12;
+  font-size: 13px;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.12);
+}
+.figbloom-account-notice span {
+  flex: 1;
+}
+.figbloom-account-notice button {
+  font-weight: 600;
+  text-decoration: underline;
+}

@@ -6,6 +6,7 @@ import { TRACKING_CONSENT_VERSION } from "./trackingController.js";
 import { setImageField } from "./uploadController.js";
 import { TEAM_ROLES, canManageTeam } from "../lib/staffRoles.js";
 import { enqueueStaffSyncSafely } from "../lib/platform/staffEvents.js";
+import { enqueueMemberSyncSafely } from "../lib/platform/members.js";
 import { findMember, findMembers, teamAudit } from "../lib/memberships.js";
 
 // Self-editable profile fields — deliberately excludes identity/account
@@ -180,6 +181,8 @@ export async function updateAdminAccess(req, res) {
     const admin = await findMember(prisma, { userId: String(req.params.id), role: "ADMIN", ...tenantScope(req) }, { user: {} });
     if (!admin) return res.status(404).json({ error: "Admin not found" });
     await prisma.membership.update({ where: { id: admin.membershipId }, data: { adminAccess } });
+    // full access makes them an admin for the ERP portal (PLATFORM_MEMBERS)
+    await enqueueMemberSyncSafely(prisma, admin.id, admin.companyId);
     return res.json(toApi(await findMember(prisma, { id: admin.membershipId })));
   } catch (err) {
     console.error(err);
@@ -262,6 +265,7 @@ export async function updateTeamMember(req, res) {
     if (member.id === req.user.id) return res.status(400).json({ error: "You can't change your own role" });
     await prisma.membership.update({ where: { id: member.membershipId }, data: { role, adminAccess } });
     if (member.role !== role) await enqueueStaffSyncSafely(prisma, member.id, member.companyId);
+    await enqueueMemberSyncSafely(prisma, member.id, member.companyId);
     return res.json(toApi(await findMember(prisma, { id: member.membershipId }, { user: TEAM_FIELDS })));
   } catch (err) {
     console.error(err);
@@ -290,6 +294,7 @@ export async function setPersonStatus(req, res) {
       if (!otherFleets) await prisma.refreshToken.updateMany({ where: { userId: person.id, revoked: false }, data: { revoked: true } });
     }
     await enqueueStaffSyncSafely(prisma, person.id, person.companyId);
+    await enqueueMemberSyncSafely(prisma, person.id, person.companyId);
     await teamAudit(prisma, {
       companyId: person.companyId,
       actorUserId: req.user.support ? null : req.user.id,

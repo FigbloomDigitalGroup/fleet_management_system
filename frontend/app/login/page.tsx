@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, FormEvent } from "react";
+import { useEffect, useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import { useAuth } from "../context/AuthContext";
 import AuthHeroPanel from "../components/AuthHeroPanel";
@@ -12,6 +12,7 @@ import AccountStatus, { AccountStatusInfo, isAccountStatusCode } from "../compon
 import { ApiError } from "../lib/api";
 import { landAfterSignIn } from "../lib/signInLanding";
 import { FigbloomPool, figbloomSignInEnabled, startFigbloomSignIn } from "../lib/figbloomSignIn";
+import { autoSignInTarget, loadFigbloomSettings, whenShown } from "../lib/figbloomPortal";
 
 const STEPS = [
   { n: 1, title: "Register your fleet", text: "Create your account in minutes, as a business or just for your own vehicles." },
@@ -27,8 +28,23 @@ function nextParam(): string | null {
 }
 
 export default function LoginPage() {
-  const { login } = useAuth();
+  const { login, user, loading } = useAuth();
   const router = useRouter();
+
+  // A link from Figbloom (the ERP portal or the Figbloom bar) that landed
+  // here without a session: Figbloom sign-in starts by itself
+  // (lib/figbloomPortal.ts), except within 5 minutes of the last try.
+  useEffect(() => {
+    if (loading || user) return;
+    let cancelled = false;
+    loadFigbloomSettings().then((settings) => {
+      const target = cancelled ? null : autoSignInTarget(new URL(window.location.href), settings, document.cookie);
+      if (target) whenShown(() => window.location.replace(target));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [loading, user]);
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");

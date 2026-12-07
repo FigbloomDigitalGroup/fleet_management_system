@@ -18,6 +18,7 @@ import { ADMIN_ACCESS_LEVELS, companyRefusal, teamAudit } from "../lib/membershi
 import { hashToken, sessionResponse } from "../lib/session.js";
 import { SUPPORT_TOKEN_TYPE } from "../lib/supportSession.js";
 import { enqueueStaffSyncSafely } from "../lib/platform/staffEvents.js";
+import { enqueueMemberSyncSafely } from "../lib/platform/members.js";
 import { cognitoSignInEnabled } from "../lib/cognito.js";
 import { FigbloomAccountError, figbloomAccounts, sendAccountError } from "../lib/figbloomAccounts.js";
 
@@ -418,6 +419,8 @@ export async function acceptInvitation(req, res) {
 
     // Figbloom HR: a new (or switched back on) person in this fleet
     await enqueueStaffSyncSafely(prisma, user.id, inv.companyId);
+    // the ERP portal (only while PLATFORM_MEMBERS is on)
+    await enqueueMemberSyncSafely(prisma, user.id, inv.companyId);
     await teamAudit(prisma, {
       companyId: inv.companyId,
       actorUserId: user.id,

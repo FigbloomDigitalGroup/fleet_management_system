@@ -45,3 +45,57 @@ export function hrMyHrUrl(env = process.env) {
   }
   return raw.replace(/\/+$/, "");
 }
+
+// ---- The ERP portal, stage 1 (ERP PORTAL_CONTRACT.md 4.2, 5 and 11.3).
+// Every switch below is off by default, so merging changes nothing.
+
+const isOn = (value) => String(value ?? "").trim().toLowerCase() === "on";
+
+// PLATFORM_MEMBERS=on: who is in each Fleet company is reported to the
+// platform (PUT /products/fleet/tenants/{companyId}/members), through the
+// outbox (lib/platform/members.js), so the ERP portal can list the company.
+export function platformMembersEnabled(env = process.env) {
+  return isOn(env.PLATFORM_MEMBERS);
+}
+
+// PLATFORM_EVENTS=on: platform.module.enabled for "fleet" sets a Fleet
+// company up from the Figbloom company profile (lib/platform/moduleEnabled.js).
+// Off: such an event is answered 503 and kept by the platform for later.
+export function platformEventsEnabled(env = process.env) {
+  return isOn(env.PLATFORM_EVENTS);
+}
+
+// FIGBLOOM_BAR=on: the Figbloom bar across the top of the dashboard, and
+// every sign-out ends with the portal's sign-out (the dashboard reads this
+// from GET /api/auth/figbloom-settings).
+export function figbloomBarEnabled(env = process.env) {
+  return isOn(env.FIGBLOOM_BAR);
+}
+
+// FIGBLOOM_COMPANY_LINKS=on (or FIGBLOOM_BAR=on, whose company switcher relies on it): ?figbloom_company=<platform
+// company id> on a signed-in dashboard page switches to that company, or starts an account switch when the person
+// isn't in it. Off: the parameter is ignored, as before.
+export function companyLinksEnabled(env = process.env) {
+  return isOn(env.FIGBLOOM_COMPANY_LINKS) || figbloomBarEnabled(env);
+}
+
+// Sign-in without a click: on whenever Figbloom sign-in is on
+// (COGNITO_SIGN_IN=on), unless FIGBLOOM_AUTO_SIGN_IN=off.
+export function autoSignInEnabled(env = process.env) {
+  return isOn(env.COGNITO_SIGN_IN) && String(env.FIGBLOOM_AUTO_SIGN_IN ?? "").trim().toLowerCase() !== "off";
+}
+
+export const DEFAULT_PORTAL_URL = "https://erp.figbloom.org";
+
+// The portal's origin: FIGBLOOM_PORTAL_URL when it is an https address,
+// else https://erp.figbloom.org.
+export function portalUrl(env = process.env) {
+  const given = String(env.FIGBLOOM_PORTAL_URL ?? "").trim();
+  try {
+    const url = new URL(given);
+    if (url.protocol === "https:" && !url.username && !url.password) return url.origin;
+  } catch {
+    // not an address: the default
+  }
+  return DEFAULT_PORTAL_URL;
+}

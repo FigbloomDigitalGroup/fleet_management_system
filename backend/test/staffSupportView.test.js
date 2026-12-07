@@ -399,14 +399,16 @@ function fakeClient({ fail } = {}) {
 function platformDb(company) {
   const links = [];
   const queued = [];
-  return {
+  const pdb = {
     links,
     queued,
+    $transaction: async (fn) => fn(pdb),
     company: { findUnique: async () => ({ ...company, slug: "juma-transport", memberships: [{ user: { email: "o@x.test" } }] }) },
     user: { findFirst: async () => ({ email: "o@x.test" }) },
-    platformLink: { upsert: async ({ create }) => links.push(create) },
+    platformLink: { upsert: async ({ create }) => links.push(create), findUnique: async () => null },
     $executeRaw: async (_s, ...values) => queued.push(values[1]),
   };
+  return pdb;
 }
 
 test("a staff-created fleet registers with the platform the backfill way: active, then queued", async () => {
