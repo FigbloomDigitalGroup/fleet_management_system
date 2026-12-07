@@ -4,6 +4,8 @@
 import { QUEUE_KIND } from "./outbox.js";
 
 const LEASE_MS = 5 * 60 * 1000;
+// PlatformLink kind marking a company the platform set up (platform.module.enabled; lib/platform/moduleEnabled.js).
+export const PLATFORM_SETUP_KIND = "platform_setup";
 
 // Times are the app's clock, passed in, never the database's now(): like
 // every other DateTime in this schema they are UTC in "timestamp without time
@@ -107,5 +109,7 @@ export async function loadCompanyForSync(db, id) {
   });
   if (!company) return null;
   const { memberships, ...rest } = company;
-  return { ...rest, ownerEmail: memberships[0]?.user?.email ?? null };
+  // set up from the platform (platform.module.enabled): the platform's own, never registered by Fleet
+  const platformMade = !!(await db.platformLink.findUnique({ where: { kind_localId: { kind: PLATFORM_SETUP_KIND, localId: id } } }));
+  return { ...rest, ownerEmail: memberships[0]?.user?.email ?? null, platformMade };
 }

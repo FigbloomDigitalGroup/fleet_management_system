@@ -7,6 +7,8 @@ import { useAuth } from "../context/AuthContext";
 import { ApiError } from "../lib/api";
 import { FigbloomPool, readFigbloomReturn, startFigbloomSignIn } from "../lib/figbloomSignIn";
 import { landAfterSignIn } from "../lib/signInLanding";
+import { isQuietError, loggableError, quietLoginPath } from "../lib/figbloomPortal";
+import { notify } from "../lib/notify";
 import CenteredCard from "../components/CenteredCard";
 import AccountStatus, { AccountStatusInfo, isAccountStatusCode } from "../components/AccountStatus";
 
@@ -15,10 +17,17 @@ const BUTTON = "w-full rounded bg-orange-500 py-2.5 text-sm font-medium text-whi
 // Figbloom's sign-in page sends the browser back here with a code
 // (lib/figbloomSignIn.ts); the API swaps it for Fleet's session, and the
 // person lands where Fleet's own sign-in would have taken them.
+//
+// A sign-in started by itself (lib/figbloomPortal.ts) is different in two ways:
+// - automatic (prompt=none): Figbloom's login_required, interaction_required
+//   and consent_required go quietly to /login with the page kept; any other
+//   error is logged (its code only) and shown as before.
+// - an account switch: whatever goes wrong, the session Fleet has is kept and
+//   the person goes back to the page; never an error page or /login.
 export default function FigbloomCallback({ pool }: { pool: FigbloomPool }) {
   const query = useSearchParams();
   const router = useRouter();
-  const { completeFigbloomSignIn } = useAuth();
+  const { completeFigbloomSignIn, completeFigbloomSwitch } = useAuth();
   const [error, setError] = useState<string | null>(null);
   const [status, setStatus] = useState<AccountStatusInfo | null>(null);
   const [retrying, setRetrying] = useState(false);
@@ -29,6 +38,33 @@ export default function FigbloomCallback({ pool }: { pool: FigbloomPool }) {
     if (started.current) return;
     started.current = true;
     const back = readFigbloomReturn(pool, new URLSearchParams(query.toString()));
+    const { attempt } = back;
+    if (attempt.switchTo) {
+      // never an error page or /login from a switch: the session is kept unless a new account that can get in came back
+      if ("error" in back) {
+        if (back.cognitoError && !isQuietError(back.cognitoError)) console.warn(`[figbloom sign-in] an account switch came back with error=${loggableError(back.cognitoError)}`);
+        router.replace(back.next ?? "/dashboard");
+        return;
+      }
+      completeFigbloomSwitch(back)
+        .then((result) => {
+          if (result.outcome === "kept") {
+            router.replace(back.next ?? "/dashboard");
+            return;
+          }
+          notify({ kind: "info", title: "Switched to your Figbloom account", message: `Fleet is now signed in as ${result.user.email}, the account Figbloom is signed in as.` });
+          router.replace(landAfterSignIn(result.user, result.land));
+        })
+        .catch(() => router.replace(back.next ?? "/dashboard"));
+      return;
+    }
+    if ("error" in back && attempt.auto && back.cognitoError) {
+      if (isQuietError(back.cognitoError)) {
+        router.replace(quietLoginPath(back.next));
+        return;
+      }
+      console.warn(`[figbloom sign-in] an automatic sign-in came back with error=${loggableError(back.cognitoError)}`);
+    }
     const signIn = "error" in back ? Promise.reject(new Error(back.error)) : completeFigbloomSignIn(back);
     signIn
       .then((user) => router.replace(landAfterSignIn(user, "error" in back ? null : back.next)))
@@ -47,7 +83,7 @@ export default function FigbloomCallback({ pool }: { pool: FigbloomPool }) {
           setError(e.message || "We couldn't sign you in. Please try again.");
         }
       });
-  }, [pool, query, completeFigbloomSignIn, router]);
+  }, [pool, query, completeFigbloomSignIn, completeFigbloomSwitch, router]);
 
   function again() {
     setRetrying(true);

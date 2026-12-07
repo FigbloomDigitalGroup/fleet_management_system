@@ -64,8 +64,30 @@ function isOutage(err) {
  *   adoptStatus  optional (company, organizationAnswer) -> outcome: with decisions on, the platform's answer is its
  *                decision (a new company is pending there, or active with auto-approve), applied like a webhook
  *   sendStaff    optional (row) -> { sent }: a "staff" row as a fleet.staff.* event (lib/platform/staffEvents.js)
+ *   sendMember   optional (row) -> { sent }: a "member" row as PUT .../members (lib/platform/members.js); it may
+ *                throw RetryLater to wait (for the company's link) without counting as a failure
+ *   sendAddedEmail  optional (row) -> { sent }: an "added_email" row, the "You've been added" email owed to
+ *                someone set-up from the platform made an admin (lib/platform/moduleEnabled.js)
+ *   beforeTenantLink  optional (companyId): runs just before a company's tenant link is written (the company's
+ *                people are queued then, before the link, so a failure part-way is redone on the retry)
+ *
+ * A company set up from the platform (loadCompany answers platformMade: true) is never registered by Fleet: the
+ * platform made it, and registering it again would make a second platform organisation.
  */
-export async function processQueue({ queue, client, loadCompany, recordLink, decisionsEnabled = false, adoptStatus, sendStaff, limit = 50, log = console }) {
+export async function processQueue({
+  queue,
+  client,
+  loadCompany,
+  recordLink,
+  decisionsEnabled = false,
+  adoptStatus,
+  sendStaff,
+  sendMember,
+  sendAddedEmail,
+  beforeTenantLink,
+  limit = 50,
+  log = console,
+}) {
   const rows = await queue.claim(limit);
   const report = { claimed: rows.length, sent: 0, failed: [], deferred: 0, adopted: 0 };
 
@@ -78,19 +100,27 @@ export async function processQueue({ queue, client, loadCompany, recordLink, dec
         if (result?.sent) report.sent++;
         continue;
       }
+      const other = row.kind === "member" ? sendMember : row.kind === "added_email" ? sendAddedEmail : null;
+      if (other) {
+        const result = await other(row);
+        await queue.done(row.id, row.version);
+        if (result?.sent) report.sent++;
+        continue;
+      }
       if (row.kind !== QUEUE_KIND) {
         await queue.failed(row.id, `unknown kind ${row.kind}`, 3600);
         report.failed.push({ localId: row.localId, error: "unknown_kind" });
         continue;
       }
       const company = await loadCompany(row.localId);
-      if (!company) {
-        await queue.done(row.id, row.version); // deleted since it was queued
+      if (!company || company.platformMade) {
+        await queue.done(row.id, row.version); // deleted since it was queued, or the platform's own
         continue;
       }
       const org = await client.putOrganization(company.id, organizationBody(company));
       await recordLink("organization", company.id, org?.organization_id ?? null);
       const tenant = await client.putTenant(company.id, tenantBody(company));
+      if (beforeTenantLink) await beforeTenantLink(company.id);
       await recordLink("tenant", company.id, tenant?.tenant_id ?? tenant?.id ?? null);
       // false: it changed while on its way and is handed back to be sent again
       await queue.done(row.id, row.version);
@@ -100,7 +130,13 @@ export async function processQueue({ queue, client, loadCompany, recordLink, dec
       }
     } catch (err) {
       const message = err?.message || String(err);
-      log.error(`[platform] ${row.kind === "staff" ? "person" : "company"} ${row.localId} not sent (attempt ${row.attempts}): ${message}`);
+      if (Number.isFinite(err?.retryInSeconds)) {
+        // waiting for something else (a member report for a company not linked yet): not a failure
+        await queue.failed(row.id, message, err.retryInSeconds);
+        report.waiting = (report.waiting ?? 0) + 1;
+        continue;
+      }
+      log.error(`[platform] ${row.kind === "company" ? "company" : row.kind === "staff" ? "person" : row.kind} ${row.localId} not sent (attempt ${row.attempts}): ${message}`);
       await queue.failed(row.id, message, backoffSeconds(row.attempts));
       report.failed.push({ localId: row.localId, error: message });
       if (isOutage(err)) {

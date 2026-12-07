@@ -8,9 +8,14 @@ import { Role, User } from "../types/auth";
 // After a session timeout (or a link opened while signed out) the sign-in
 // carries next=<page>; go back there if it's in this person's area.
 // Starting a new fleet and invitation links work for everyone.
+// The short entry pages Figbloom's portal and bar link to (/vehicles,
+// /drivers, ...: app/(entry)): they forward to the person's own area.
+export const ENTRY_PATHS = ["/dashboard", "/vehicles", "/drivers", "/trips", "/maintenance"];
+const isEntryPath = (path: string) => ENTRY_PATHS.some((p) => path === p || path.startsWith(`${p}?`));
+
 export function returnPathFor(role: Role | null, next: string | null): string | null {
   if (!isSafeReturnPath(next)) return null;
-  if (next.startsWith("/new-fleet") || next.startsWith("/invite/")) return next;
+  if (next.startsWith("/new-fleet") || next.startsWith("/invite/") || isEntryPath(next)) return next;
   if (!role) return null;
   const area = redirectPathForRole(role).split("/")[1];
   return next === `/${area}` || next.startsWith(`/${area}/`) || next.startsWith("/help") ? next : null;

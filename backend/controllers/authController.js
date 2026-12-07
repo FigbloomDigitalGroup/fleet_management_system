@@ -9,6 +9,7 @@ import { getPlatformSettings } from "./settingsController.js";
 import { platformDecisionsEnabled } from "../lib/platform/settings.js";
 import { enqueueCompanySync } from "../lib/platform/store.js";
 import { enqueueStaffSyncSafely } from "../lib/platform/staffEvents.js";
+import { enqueueMemberSyncSafely } from "../lib/platform/members.js";
 import { STAFF_ROLES, canManageTeam } from "../lib/staffRoles.js";
 import { companyRefusal, chooseMembership, membershipsOf, usableMemberships, usableOn, NO_FLEET_MESSAGE } from "../lib/memberships.js";
 import { actsAsStaff, hashToken, sessionResponse } from "../lib/session.js";
@@ -184,6 +185,8 @@ export async function registerCompany(req, res) {
     });
     // the owner, to Figbloom HR (only while HR_INTEGRATION_ENABLED is on)
     await enqueueStaffSyncSafely(prisma, user.id, company.id);
+    // the ERP portal (only while PLATFORM_MEMBERS is on): sent once the company is on the platform
+    await enqueueMemberSyncSafely(prisma, user.id, company.id);
 
     sendCompanyWelcomeEmail(user.email, {
       ownerName: user.fullName,
@@ -239,6 +242,7 @@ export async function createFleetForMe(req, res) {
       createCompanyForOwner(tx, { companyName, industry: req.body.industry, ownerId: me.id, settings })
     );
     await enqueueStaffSyncSafely(prisma, me.id, company.id);
+    await enqueueMemberSyncSafely(prisma, me.id, company.id);
     sendCompanyWelcomeEmail(me.email, {
       ownerName: me.fullName,
       companyName: company.name,
@@ -352,6 +356,7 @@ export async function createUserUnderCompany(req, res) {
     });
     sendWelcomeInBackground({ ...user, role }, await companyNameOf(companyId));
     await enqueueStaffSyncSafely(prisma, user.id, String(companyId));
+    await enqueueMemberSyncSafely(prisma, user.id, String(companyId));
 
     return res.status(201).json({
       message: `${role} account created`,
@@ -434,6 +439,7 @@ export async function bulkImportDrivers(req, res) {
         companyName ??= await companyNameOf(companyId);
         sendWelcomeInBackground({ ...created, role: "DRIVER" }, companyName);
         await enqueueStaffSyncSafely(prisma, created.id, String(companyId));
+        await enqueueMemberSyncSafely(prisma, created.id, String(companyId));
         results.push({ row: rowNumber, email, status: "created", generatedPassword });
         createdCount++;
       } catch (err) {

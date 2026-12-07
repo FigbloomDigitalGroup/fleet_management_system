@@ -11,6 +11,7 @@ import { registerDecidedCompany } from "../lib/platform/backfill.js";
 import { platformDecisionsEnabled } from "../lib/platform/settings.js";
 import { getPlatformSettings } from "./settingsController.js";
 import { enqueueStaffSyncSafely } from "../lib/platform/staffEvents.js";
+import { enqueueMemberSyncSafely } from "../lib/platform/members.js";
 import { INDUSTRIES, uniqueCompanySlug, sendWelcomeInBackground } from "./authController.js";
 import { sendCompanyWelcomeEmail } from "../lib/mailer.js";
 import { cognitoSignInEnabled } from "../lib/cognito.js";
@@ -149,6 +150,7 @@ export async function createFleet(req, res) {
       return [company, owner];
     });
     await enqueueStaffSyncSafely(prisma, owner.id, company.id);
+    await enqueueMemberSyncSafely(prisma, owner.id, company.id);
 
     // The owner sets their own password from the email (as for admins and
     // drivers); someone who already has a Figbloom password just signs in.

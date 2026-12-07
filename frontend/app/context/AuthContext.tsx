@@ -2,7 +2,7 @@
 
 import { createContext, useContext, useEffect, useState, ReactNode } from "react";
 import { useRouter } from "next/navigation";
-import { apiRequest } from "../lib/api";
+import { API_URL, apiRequest } from "../lib/api";
 import { isStaffRole } from "../lib/staffRoles";
 import { User, LoginResponse, SupportView, Membership } from "../types/auth";
 import { STAFF_SESSION_KEY, SUPPORT_VIEW_ENDED_EVENT, enterSupportSession, restoreStaffSession } from "../lib/supportView";
@@ -10,6 +10,16 @@ import { MEMBERSHIPS_KEY, PENDING_FLEET_KEY, SESSION_CHANGED_EVENT, SessionChang
 import { redirectPathForRole, roleLabel } from "../lib/roleRedirect";
 import { notify } from "../lib/notify";
 import { FigbloomPool, FigbloomReturn, figbloomLogoutUrl, sessionPool } from "../lib/figbloomSignIn";
+import {
+  AUTO_TRIED_COOKIE,
+  SAME_ACCOUNT_PAUSE_SECONDS,
+  cachedFigbloomSettings,
+  clearFlag,
+  loadFigbloomSettings,
+  portalSignOutUrl,
+  setFlag,
+  SWITCH_PAUSE_COOKIE,
+} from "../lib/figbloomPortal";
 
 interface RegisterPayload {
   companyName: string;
@@ -42,6 +52,9 @@ interface AuthContextType {
   login: (email: string, password: string) => Promise<User>;
   // The callback page: Figbloom's code -> Fleet's session (lib/figbloomSignIn.ts).
   completeFigbloomSignIn: (back: FigbloomReturn) => Promise<User>;
+  // The callback page, for an account switch (lib/figbloomPortal.ts): the
+  // session is replaced only by an account that can get in, else kept.
+  completeFigbloomSwitch: (back: FigbloomReturn) => Promise<SwitchResult>;
   register: (payload: RegisterPayload) => Promise<RegisterResult>;
   // Starts a session from tokens already in hand (a pending registration
   // that was switched on while its owner waited on the "received" screen).
@@ -69,6 +82,10 @@ interface RegisterResult {
   // switched on and sign the owner in without retyping their password.
   session?: LoginResponse;
 }
+
+// switched: the new session is in place (land: where to go); kept: the
+// session as it was (sameAccount: Figbloom answered with the same person).
+export type SwitchResult = { outcome: "switched"; user: User; land: string | null } | { outcome: "kept"; sameAccount: boolean };
 
 const AuthContext = createContext<AuthContextType | null>(null);
 
@@ -111,6 +128,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       }
     }
     setLoading(false);
+    // the ERP portal's settings (the bar, sign-in without a click), fresh once per page load
+    void loadFigbloomSettings();
   }, []);
 
   // A token refresh moved the session to another fleet (switched off where
@@ -273,7 +292,61 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       notifyErrors: false,
     });
     persistSession(data);
+    // signed in: sign-in without a click may start again next time (after a sign-out, say)
+    clearFlag(AUTO_TRIED_COOKIE);
     return data.user;
+  }
+
+  async function completeFigbloomSwitch(back: FigbloomReturn): Promise<SwitchResult> {
+    const kept = (sameAccount = false): SwitchResult => {
+      clearFlag(AUTO_TRIED_COOKIE);
+      if (sameAccount) setFlag(SWITCH_PAUSE_COOKIE, SAME_ACCOUNT_PAUSE_SECONDS);
+      return { outcome: "kept", sameAccount };
+    };
+    const oldToken = localStorage.getItem("accessToken");
+    const oldRefresh = localStorage.getItem("refreshToken");
+    const current: User | null = JSON.parse(localStorage.getItem("user") || "null");
+    // A plain request, not apiRequest: whatever happens, this session must not be ended or refreshed here. The API
+    // sees which session this is (Authorization) and refuses the same person, an unknown account, or one that can't
+    // get in (409); nothing is created or linked.
+    let data: LoginResponse;
+    try {
+      const res = await fetch(`${API_URL}/api/auth/cognito/exchange`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(oldToken ? { Authorization: `Bearer ${oldToken}` } : {}) },
+        body: JSON.stringify({
+          pool: back.pool,
+          code: back.code,
+          codeVerifier: back.codeVerifier,
+          redirectUri: back.redirectUri,
+          switch: { mode: back.attempt.switchTo, company: back.attempt.company, companyId: back.attempt.companyId },
+        }),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body?.accessToken) return kept(res.status === 409 && body?.reason === "same_account");
+      data = body as LoginResponse;
+    } catch {
+      return kept();
+    }
+    if (current && data.user.id === current.id) {
+      // the same person after all (their old token had run out): the new tokens are dropped, the session stays
+      fetch(`${API_URL}/api/auth/logout`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: data.refreshToken }) }).catch(() => {});
+      return kept(true);
+    }
+    // the new session first; only then the old one ends (Fleet's own only: never the portal's or Figbloom's), and a
+    // failure there never costs the new session
+    persistSession(data);
+    clearFlag(AUTO_TRIED_COOKIE);
+    if (oldRefresh) {
+      try {
+        await fetch(`${API_URL}/api/auth/logout`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: oldRefresh }) });
+      } catch {
+        // the old refresh token simply runs out
+      }
+    }
+    // a bar switch whose new account isn't in the page's company lands in its own company instead
+    const samePlace = back.attempt.switchTo === "link" || (!!back.attempt.companyId && data.user.companyId === back.attempt.companyId);
+    return { outcome: "switched", user: data.user, land: samePlace ? back.next : null };
   }
 
   // A company that needs platform approval first comes back "pending": no
@@ -307,6 +380,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // A session from Figbloom sign-in also ends Figbloom's own (Cognito's
     // cookie), unless this is a timeout: then signing in again is one click.
     const pool: FigbloomPool | null = options?.returnTo ? null : sessionPool(localStorage.getItem("accessToken"));
+    // With the Figbloom bar on, every sign-out a person asks for ends with the
+    // portal's sign-out (it ends the portal's session and Figbloom's), whatever
+    // the session was: Figbloom, Fleet's own password, or none of Figbloom's.
+    // Figbloom staff (the staff pool) keep the staff pool's sign-out: the
+    // portal never had their session, and their staff sign-in must end.
+    const settings = cachedFigbloomSettings();
+    const viaPortal = !options?.returnTo && !!settings?.bar && pool !== "staff";
     const refreshToken = localStorage.getItem("refreshToken");
     if (refreshToken) {
       // Best-effort — revoke the refresh token server-side so it can't be
@@ -325,6 +405,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
     setMemberships([]);
     setSignedOut(true);
+    clearFlag(AUTO_TRIED_COOKIE);
+    if (viaPortal && settings) {
+      window.location.assign(portalSignOutUrl(settings.portalUrl, window.location.origin));
+      return;
+    }
     const figbloomLogout = pool ? figbloomLogoutUrl(pool) : null;
     if (figbloomLogout) {
       window.location.assign(figbloomLogout); // back to /login from there
@@ -346,6 +431,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         createFleet,
         login,
         completeFigbloomSignIn,
+        completeFigbloomSwitch,
         register,
         adoptSession: persistSession,
         logout,

@@ -7,6 +7,7 @@ import { redirectPathForRole } from "../lib/roleRedirect";
 import CenteredCard from "../components/CenteredCard";
 import CreateFleetForm from "../components/CreateFleetForm";
 import FullPageLoading from "../components/FullPageLoading";
+import FigbloomCompanyLink from "../components/FigbloomCompanyLink";
 
 // Signed in, but in no fleet any more (every membership switched off or
 // removed): say so plainly, and offer the two ways forward.
@@ -25,6 +26,8 @@ export default function NoFleetPage() {
 
   return (
     <CenteredCard title="You're not part of any fleet right now">
+      {/* a ?figbloom_company= link from Figbloom: into that company, if they're in it */}
+      <FigbloomCompanyLink />
       {creating ? (
         <CreateFleetForm onCancel={() => setCreating(false)} onDone={() => setCreating(false)} />
       ) : (

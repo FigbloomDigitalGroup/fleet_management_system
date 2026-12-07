@@ -12,6 +12,7 @@ import { PlatformError } from "./client.js";
 import { organizationBody, tenantBody, platformStatusOf } from "./outbox.js";
 import { loadCompanyForSync, recordPlatformLink, enqueueCompanySync } from "./store.js";
 import { applyPlatformDecision } from "./decisions.js";
+import { enqueueCompanyMembers } from "./members.js";
 
 const PAGE = 200;
 
@@ -48,6 +49,9 @@ export async function backfillCompany(db, client, id, { dryRun = false } = {}) {
   const company = await loadCompanyForSync(db, id);
   if (!company) return null;
   const entry = { id, name: company.name, status: company.status, platformStatus: platformStatusOf(company.status), ownerEmail: company.ownerEmail };
+  // set up by the platform (platform.module.enabled): linked already, and never registered by Fleet (that would make a
+  // second platform organisation)
+  if (company.platformMade) return { ...entry, result: "platform_made" };
   if (dryRun) return entry;
   try {
     let org;
@@ -63,6 +67,9 @@ export async function backfillCompany(db, client, id, { dryRun = false } = {}) {
     entry.platformOrganizationStatus = org?.status;
     await recordPlatformLink(db, "organization", id, org?.organization_id ?? null);
     const tenant = await client.putTenant(id, tenantBody(company));
+    // linked for the first time: its people are queued for the ERP portal (PLATFORM_MEMBERS), before the link is written
+    const before = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: id } } });
+    if (!before?.platformId) await enqueueCompanyMembers(db, id);
     await recordPlatformLink(db, "tenant", id, tenant?.tenant_id ?? tenant?.id ?? null);
   } catch (err) {
     entry.result = "error";

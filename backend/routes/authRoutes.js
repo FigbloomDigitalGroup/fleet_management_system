@@ -22,6 +22,7 @@ import {
   switchFleet,
 } from "../controllers/authController.js";
 import { cognitoExchange, confirmEmail } from "../controllers/cognitoController.js";
+import { getFigbloomBar, getFigbloomSettings, openFigbloomCompany, startFigbloomSwitch } from "../controllers/figbloomController.js";
 
 const router = express.Router();
 
@@ -41,6 +42,13 @@ router.post("/reset-password", resetPasswordLimiter, resetPassword);
 router.get("/memberships", authenticateIdentity, myMemberships);
 router.post("/switch-fleet", authenticateIdentity, switchFleet);
 router.post("/fleets", registerLimiter, authenticateIdentity, createFleetForMe);
+
+// The ERP portal (ERP PORTAL_CONTRACT.md 5 and 11.3; lib/figbloomPortal.js): the dashboard's settings for it, the
+// Figbloom bar's details, ?figbloom_company= links, and switching to the portal's account.
+router.get("/figbloom-settings", getFigbloomSettings);
+router.get("/figbloom-bar", authenticateIdentity, getFigbloomBar);
+router.post("/figbloom-company", authenticateIdentity, openFigbloomCompany);
+router.post("/figbloom-switch", cognitoExchangeLimiter, authenticateIdentity, startFigbloomSwitch);
 
 router.post(
   "/users",

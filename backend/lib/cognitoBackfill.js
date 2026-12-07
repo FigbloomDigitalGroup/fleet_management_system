@@ -9,6 +9,7 @@
 // of their own are left out: their staff-pool accounts are made by hand.
 // Running it twice is harmless: linked people are skipped.
 import { figbloomAccounts } from "./figbloomAccounts.js";
+import { enqueueUserMembers } from "./platform/members.js";
 
 const ROLE_ORDER = ["COMPANY_OWNER", "ADMIN"];
 
@@ -47,6 +48,8 @@ export async function backfillFigbloomAccounts(db, { apply = false, sendWelcome,
     try {
       const account = await figbloomAccounts.ensure({ email: person.email, name: person.fullName });
       await db.user.update({ where: { id: person.id }, data: { identitySub: account.sub } });
+      // every company they are in, for the ERP portal (only while PLATFORM_MEMBERS is on)
+      await enqueueUserMembers(db, person.id).catch((err) => log(`could not queue ${person.email} for the ERP portal: ${err.message}`));
       out.linked++;
       if (account.created) {
         await sendWelcome(person, person.companyName);

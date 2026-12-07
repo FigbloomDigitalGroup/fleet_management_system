@@ -404,7 +404,7 @@ function platformDb(company) {
     queued,
     company: { findUnique: async () => ({ ...company, slug: "juma-transport", memberships: [{ user: { email: "o@x.test" } }] }) },
     user: { findFirst: async () => ({ email: "o@x.test" }) },
-    platformLink: { upsert: async ({ create }) => links.push(create) },
+    platformLink: { upsert: async ({ create }) => links.push(create), findUnique: async () => null },
     $executeRaw: async (_s, ...values) => queued.push(values[1]),
   };
 }

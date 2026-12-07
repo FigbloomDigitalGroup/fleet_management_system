@@ -25,6 +25,8 @@
 // (the person is in another company), person_mismatch (the application is
 // recorded for someone else).
 
+import { enqueueMemberSync } from "./members.js";
+
 function isUniqueViolation(err) {
   return err?.code === "P2002" || err?.cause?.code === "23505" || /unique constraint/i.test(err?.message ?? "");
 }
@@ -79,6 +81,8 @@ export async function applyEmployeeLeft(db, input) {
     await tx.platformLink.deleteMany({ where: { kind: "staff", localId: `${user.id}:${user.companyId}` } });
     if (user.status !== "active") return { outcome: "already_inactive" };
     await tx.membership.update({ where: { id: user.membershipId }, data: { status: "disabled" } });
+    // the ERP portal (only while PLATFORM_MEMBERS is on): part of this transaction
+    await enqueueMemberSync(tx, user.id, user.companyId);
     const otherFleets = await tx.membership.count({ where: { userId: user.id, status: "active" } });
     if (!otherFleets) await tx.refreshToken.updateMany({ where: { userId: user.id, revoked: false }, data: { revoked: true } });
     return { outcome: "deactivated", role: user.role };

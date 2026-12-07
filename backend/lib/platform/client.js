@@ -60,6 +60,21 @@ export class PlatformClient {
     return this.call("PUT", `/products/${PLATFORM_MODULE}/tenants/${encodeURIComponent(localId)}`, body);
   }
 
+  // PUT /products/fleet/tenants/{companyId}/members { sub, status, is_admin }
+  // (ERP PORTAL_CONTRACT.md 4.2): one person in one Fleet company, "active"
+  // or "removed". An upsert there. 404 tenant_not_found while the company
+  // isn't linked on the platform.
+  putMember(localId, body) {
+    return this.call("PUT", `/products/${PLATFORM_MODULE}/tenants/${encodeURIComponent(localId)}/members`, body);
+  }
+
+  // PUT /tenants/{id}/links/fleet { local_tenant_id, local_slug }: tells the
+  // platform which Fleet company a Figbloom company is (an upsert there; 409
+  // local_id_linked_elsewhere when that Fleet company is another's).
+  linkTenant(tenantId, body) {
+    return this.call("PUT", `/tenants/${encodeURIComponent(tenantId)}/links/${PLATFORM_MODULE}`, body);
+  }
+
   // null stops decisions (they wait on the platform, undelivered).
   putDecisionWebhook(url) {
     return this.call("PUT", `/products/${PLATFORM_MODULE}/decision-webhook`, { url });

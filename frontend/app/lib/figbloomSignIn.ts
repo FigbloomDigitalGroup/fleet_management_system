@@ -58,17 +58,40 @@ function config(pool: FigbloomPool) {
 const base64url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const randomString = (size: number) => base64url(crypto.getRandomValues(new Uint8Array(size)));
 
+// An attempt started by itself (lib/figbloomPortal.ts): auto asks Figbloom with
+// prompt=none; switchTo marks an account switch ("any": the Figbloom bar;
+// "link": a ?figbloom_company= page, with its platform company id), and
+// companyId is the Fleet company the session was in when it started.
+export interface AttemptOptions {
+  auto?: boolean;
+  switchTo?: "any" | "link";
+  company?: string | null;
+  companyId?: string | null;
+}
+
 /**
  * Off to Figbloom's sign-in page. next: the page to land on afterwards
  * (checked again on the way back). Throws when the pool isn't set up here.
  */
-export async function startFigbloomSignIn(pool: FigbloomPool, next?: string | null): Promise<void> {
+export async function startFigbloomSignIn(pool: FigbloomPool, next?: string | null, options: AttemptOptions = {}): Promise<void> {
   const c = config(pool);
   if (!c) throw new Error("Figbloom sign-in isn't set up on this site yet. Please contact Figbloom support.");
   const verifier = randomString(48); // 64 characters
   const state = randomString(24);
   const challenge = base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
-  sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ pool, state, verifier, next: next ?? null }));
+  const auto = !!options.auto;
+  const switchTo = auto && pool === "customers" ? options.switchTo : undefined;
+  sessionStorage.setItem(
+    STORAGE_KEY,
+    JSON.stringify({
+      pool,
+      state,
+      verifier,
+      next: next ?? null,
+      ...(auto ? { auto: true } : {}),
+      ...(switchTo ? { switchTo, company: options.company ?? null, companyId: options.companyId ?? null } : {}),
+    })
+  );
   const params = new URLSearchParams({
     response_type: "code",
     client_id: c.clientId,
@@ -78,6 +101,8 @@ export async function startFigbloomSignIn(pool: FigbloomPool, next?: string | nu
     code_challenge: challenge,
     code_challenge_method: "S256",
   });
+  // no sign-in page: Figbloom answers at once (signed in, or login_required)
+  if (auto) params.set("prompt", "none");
   // Figbloom's sign-in page is another site, not a page of this app
   // eslint-disable-next-line @next/next/no-location-assign-relative-destination
   window.location.assign(`${c.domain}/oauth2/authorize?${params}`);
@@ -89,31 +114,72 @@ export interface FigbloomReturn {
   codeVerifier: string;
   redirectUri: string;
   next: string | null;
+  attempt: Attempt;
+}
+
+// How the attempt was started (startFigbloomSignIn's options), read back.
+export interface Attempt {
+  auto: boolean;
+  switchTo: "any" | "link" | null;
+  company: string | null;
+  companyId: string | null;
+}
+
+// What failed, for the callback page: the message to show, Figbloom's own
+// error code (if it sent one), and the attempt (when this tab started one).
+export interface FigbloomFailure {
+  error: string;
+  cognitoError: string | null;
+  next: string | null;
+  attempt: Attempt;
 }
 
 /**
  * What came back to the callback page, checked against what was sent: the
  * exchange's body, or why not (a message to show). Single use.
  */
-export function readFigbloomReturn(pool: FigbloomPool, query: URLSearchParams): FigbloomReturn | { error: string } {
-  let saved: { pool?: string; state?: string; verifier?: string; next?: string | null } | null = null;
+export function readFigbloomReturn(pool: FigbloomPool, query: URLSearchParams): FigbloomReturn | FigbloomFailure {
+  let saved: {
+    pool?: string;
+    state?: string;
+    verifier?: string;
+    next?: string | null;
+    auto?: boolean;
+    switchTo?: string;
+    company?: string | null;
+    companyId?: string | null;
+  } | null = null;
   try {
     saved = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "null");
     sessionStorage.removeItem(STORAGE_KEY);
   } catch {
     saved = null;
   }
+  // only this tab's own attempt counts (its state must match)
+  const ours = !!saved && saved.pool === pool && !!saved.state && saved.state === query.get("state");
+  const attempt: Attempt = {
+    auto: ours && saved?.auto === true,
+    switchTo: ours && (saved?.switchTo === "any" || saved?.switchTo === "link") ? saved.switchTo : null,
+    company: ours && typeof saved?.company === "string" ? saved.company : null,
+    companyId: ours && typeof saved?.companyId === "string" ? saved.companyId : null,
+  };
+  const next = ours && typeof saved?.next === "string" ? saved.next : null;
   const cognitoError = query.get("error");
   if (cognitoError) {
-    return { error: cognitoError === "access_denied" ? "Sign-in was cancelled." : "Figbloom couldn't sign you in. Please try again." };
+    return {
+      error: cognitoError === "access_denied" ? "Sign-in was cancelled." : "Figbloom couldn't sign you in. Please try again.",
+      cognitoError,
+      next,
+      attempt,
+    };
   }
   const code = query.get("code");
   const c = config(pool);
-  if (!code || !c || !saved?.verifier || saved.pool !== pool || !saved.state || saved.state !== query.get("state")) {
+  if (!code || !c || !saved?.verifier || !ours) {
     // an old or copied link, or sign-in started in another tab
-    return { error: "This sign-in link has expired. Please sign in again." };
+    return { error: "This sign-in link has expired. Please sign in again.", cognitoError: null, next, attempt };
   }
-  return { pool, code, codeVerifier: saved.verifier, redirectUri: c.redirectUri, next: saved.next ?? null };
+  return { pool, code, codeVerifier: saved!.verifier!, redirectUri: c.redirectUri, next, attempt };
 }
 
 // The pool a Fleet session came from (its access token's `via`), if any.

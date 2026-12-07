@@ -921,6 +921,10 @@ model PlatformSyncQueue {
 // the platform's own id for it. lastDecisionAt (organisations) is the
 // decided_at of the last decision applied, so an older one arriving late is
 // not applied over a newer one.
+// kind "tenant": localId is a Company.id, platformId the platform company (tenant) id. A partial unique index
+// ("PlatformLink_tenant_platformId_key", migration 20261207100000, not expressible here) keeps one Fleet company per
+// platform company. kind "platform_setup": a company set up from the platform (platform.module.enabled), never
+// registered by Fleet's own outbox.
 model PlatformLink {
   kind           String
   localId        String
