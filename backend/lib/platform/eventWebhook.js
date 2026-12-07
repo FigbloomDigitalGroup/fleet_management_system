@@ -44,7 +44,13 @@ export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent
     try {
       if (await deliveryApplied(db, delivery)) return res.json({ ok: true, applied: false, outcome: "duplicate" });
       const result = await setUpFromPlatform(delivery, parseModuleEnabled(body), { db, env, log });
-      return res.json({ ok: true, applied: result.result !== "ignored", outcome: result.result, ...(result.companyId ? { companyId: result.companyId } : {}) });
+      return res.json({
+        ok: true,
+        applied: result.result !== "ignored",
+        outcome: result.result,
+        ...(result.companyId ? { companyId: result.companyId } : {}),
+        ...(result.leftOut?.length ? { leftOut: result.leftOut } : {}),
+      });
     } catch (err) {
       if (err instanceof EventRejectedError) {
         log.warn(`[platform] ${MODULE_ENABLED} delivery ${delivery} rejected: ${err.message}`);

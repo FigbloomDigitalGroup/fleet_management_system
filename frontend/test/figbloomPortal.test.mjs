@@ -163,3 +163,22 @@ test("after a company switch: the same page in the new role's area, the team pag
 test("settings: company links are off unless the API says so", () => {
   assert.equal(p.FIGBLOOM_OFF.companyLinks, false);
 });
+
+test("the sign-in return check runs on the normalised path: never a sign-in page, never off-site", () => {
+  for (const bad of ["/login", "/x/../login", "/%2E/login", "/LOGIN?next=/a", "/auth/callback", "/\t/evil.com", "//evil.com", null]) {
+    assert.equal(p.isSafeReturn(bad), false, String(bad));
+  }
+  assert.equal(p.isSafeReturn("/company/vehicles?figbloom_company=x"), true);
+  assert.equal(p.isSafeReturn("/login-help"), true);
+});
+
+test("the portal's sign-out: with the bar on, for everyone but Figbloom staff, and never on a timeout", () => {
+  const base = { timeout: false, bar: true, pool: "customers", supportView: false, figbloomStaff: false };
+  assert.equal(p.portalSignOutWanted(base), true);
+  assert.equal(p.portalSignOutWanted({ ...base, pool: null }), true, "Fleet's own password sessions too");
+  assert.equal(p.portalSignOutWanted({ ...base, bar: false }), false);
+  assert.equal(p.portalSignOutWanted({ ...base, timeout: true }), false);
+  assert.equal(p.portalSignOutWanted({ ...base, pool: "staff" }), false);
+  assert.equal(p.portalSignOutWanted({ ...base, pool: "password", figbloomStaff: true }), false);
+  assert.equal(p.portalSignOutWanted({ ...base, supportView: true }), false);
+});

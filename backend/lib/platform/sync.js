@@ -9,7 +9,7 @@ import { prismaQueue, loadCompanyForSync, recordPlatformLink } from "./store.js"
 import { applyPlatformDecision } from "./decisions.js";
 import { platformDecisionsEnabled } from "./settings.js";
 import { sendStaffRow, loadPersonForSync, prismaStaffLinks } from "./staffEvents.js";
-import { sendMemberRow, loadMemberForSync, companyLinkState, enqueueCompanyMembers } from "./members.js";
+import { sendMemberRow, loadMemberForSync, companyLinkState, recordTenantLink } from "./members.js";
 import { sendAddedEmailRow } from "./moduleEnabled.js";
 
 let running = false;
@@ -44,11 +44,8 @@ export async function runPlatformSync({ db = prisma, client = sharedPlatformClie
         }),
       // "You've been added" emails owed by set-up from the platform
       sendAddedEmail: (row) => sendAddedEmailRow(db, row),
-      // the first time a company is linked, its people are queued (before the link is written)
-      beforeTenantLink: async (companyId) => {
-        const link = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: companyId } } });
-        if (!link?.platformId) await enqueueCompanyMembers(db, companyId);
-      },
+      // the tenant link, and the first time its people queued, in one transaction
+      recordTenantLink: (companyId, platformId) => recordTenantLink(db, companyId, platformId),
       limit,
     });
   } finally {

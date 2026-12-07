@@ -29,6 +29,7 @@
 // Nothing is queued while PLATFORM_MEMBERS is off.
 import { PlatformError } from "./client.js";
 import { platformMembersEnabled } from "./settings.js";
+import { recordPlatformLink } from "./store.js";
 
 export const MEMBER_KIND = "member";
 // The company is still being registered: the report waits 1, 2, 4 ... minutes, at most 30. Once the company's own
@@ -141,6 +142,19 @@ export async function enqueueCompanyMembers(db, companyId, opts = {}) {
   const rows = await db.membership.findMany({ where: { companyId: String(companyId) }, select: { userId: true } });
   for (const { userId } of rows) await enqueueMemberSync(db, userId, companyId, opts);
   return rows.length;
+}
+
+/**
+ * Writes a company's tenant link and, the first time it gets the platform's id, queues its people, in one transaction:
+ * a member report can never be claimed before the link it needs is there (and dropped as "not linked"), and a failure
+ * part-way leaves neither, so the registration's retry does both again.
+ */
+export async function recordTenantLink(db, companyId, platformId, opts = {}) {
+  await db.$transaction(async (tx) => {
+    const before = await tx.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: String(companyId) } } });
+    await recordPlatformLink(tx, "tenant", String(companyId), platformId);
+    if (!before?.platformId && platformId) await enqueueCompanyMembers(tx, companyId, opts);
+  });
 }
 
 // For controllers: a failure is logged and never fails the request (the

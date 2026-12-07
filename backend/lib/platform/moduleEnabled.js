@@ -10,19 +10,25 @@
 //     "data":{"module":"fleet","tenant":{"name","slug"},"admins":[{email,name,role}],
 //             "source","profile":{legal_name,display_name,...},"branches":[...]}}}
 //
-// 1. Find the company: the one linked to this platform company, else the
-//    Fleet company the event names (if it isn't another platform company's),
-//    else create one from the profile (display name, else legal name),
-//    active at once (the platform decided), with Fleet's usual plan and trial.
-//    A Fleet company is never linked to two platform companies, nor a
-//    platform company to two Fleet companies (a partial unique index, and a
-//    lock per platform company while one is made).
+// 1. Find the company: the one linked to this platform company, else one an
+//    earlier delivery made for it but couldn't link yet (marked
+//    "platform_setup"), else the Fleet company the event names (if it isn't
+//    another platform company's), else create one from the profile (display
+//    name, else legal name), active at once (the platform decided), with
+//    Fleet's usual plan and trial. A Fleet company is never linked to two
+//    platform companies, nor a platform company to two Fleet companies (a
+//    partial unique index, and a lock per platform company while one is made).
 // 2. Link back: PUT /tenants/{id}/links/fleet { local_tenant_id, local_slug }, before anyone is added or emailed.
-//    If the platform refuses it for good, what this delivery wrote here (a new company and its links, or a new link on
-//    a company Fleet had) is taken back, so nothing is left linked here that the platform doesn't link back.
+//    The local tenant link is written only once the platform has accepted. If the platform refuses for good, a
+//    company made for this platform company and never linked (this delivery's or an earlier one's: it has no tenant
+//    link and nobody in it) is deleted, so nothing is left here that the platform doesn't link back.
 // 3. Admins: each admin's Figbloom account is found by email (POST /users,
 //    which makes one only if there is none), and their Fleet user by that
-//    sub, else by email (then linked), else a new user. The first one (the
+//    sub, else a new user. A Fleet user who already has the admin's email
+//    but isn't linked to that Figbloom account is linked by email only when
+//    the platform made the account just now (nobody else can hold it); the
+//    platform doesn't say whether an existing account's email is verified,
+//    so otherwise that admin is left out (logged, and listed in the result). The first one (the
 //    company's owners first) becomes the company's owner when it has none;
 //    the others join as admins with full access. Someone already in the
 //    company keeps what they have. Each new member is owed one "You've been
@@ -136,30 +142,42 @@ async function tenantOfCompany(db, companyId) {
   return link?.platformId ?? null;
 }
 
-/** The Fleet company already set up for this platform company, or the one the event names (if it is free). */
+// A company set-up made for this platform company (its "platform_setup" mark), linked or not yet.
+async function companyMadeFor(db, tenantId) {
+  const mark = await db.platformLink.findFirst({ where: { kind: PLATFORM_SETUP_KIND, platformId: tenantId }, select: { localId: true } });
+  return mark?.localId ?? null;
+}
+
+/**
+ * The Fleet company for this event: linked to this platform company; made by an earlier set-up for it and not linked
+ * yet (unlinked: true); or the one the event names, if it is free. -> { id, unlinked } | null
+ */
 async function existingCompany(db, e) {
   const byTenant = await companyForTenant(db, e.tenantId);
-  if (byTenant) return byTenant;
+  if (byTenant) return { id: byTenant, unlinked: false };
+  const made = await companyMadeFor(db, e.tenantId);
+  if (made) return { id: made, unlinked: true };
   if (!e.localId) return null;
   const company = await db.company.findUnique({ where: { id: e.localId }, select: { id: true } });
   if (!company) return null;
   const linked = await tenantOfCompany(db, company.id);
   if (linked && linked !== e.tenantId) throw new EventRejectedError("This Fleet company belongs to another Figbloom company.", 409);
-  return company.id;
+  return { id: company.id, unlinked: false };
 }
 
-/**
- * Keeps the platform company's id on a company Fleet already had; never a link that doesn't match.
- * -> how to take it back if the platform then refuses: null (nothing was written), "delete" or "clear".
- */
-async function linkTenantHere(db, companyId, tenantId) {
-  const mismatch = () => new EventRejectedError("This Figbloom company is already linked to another Fleet company.", 409);
+const mismatch = () => new EventRejectedError("This Figbloom company is already linked to another Fleet company.", 409);
+
+/** Before the link back: the platform company isn't another Fleet company's, nor this company another's. */
+async function checkLinkable(db, companyId, tenantId) {
   const holder = await companyForTenant(db, tenantId);
   if (holder && holder !== companyId) throw mismatch();
-  if (holder === companyId) return null;
-  const row = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: companyId } } });
-  const current = row?.platformId ?? null;
+  const current = await tenantOfCompany(db, companyId);
   if (current && current !== tenantId) throw mismatch();
+}
+
+/** After the platform accepted the link back: the local tenant link (an upsert; never a link that doesn't match). */
+async function writeTenantLink(db, companyId, tenantId) {
+  if ((await companyForTenant(db, tenantId)) === companyId) return;
   try {
     await db.platformLink.upsert({
       where: { kind_localId: { kind: "tenant", localId: companyId } },
@@ -170,38 +188,39 @@ async function linkTenantHere(db, companyId, tenantId) {
     if (!isUniqueViolation(err)) throw err;
     // another delivery got there first: fine only if what is there now is this very link
     if ((await companyForTenant(db, tenantId)) !== companyId) throw mismatch();
-    return null;
-  }
-  return row ? "clear" : "delete";
-}
-
-// Takes back what this delivery wrote here when the platform refused the link back for good.
-async function undoLocalLink(db, companyId, { created, undo }) {
-  if (created) {
-    await db.$transaction(async (tx) => {
-      await tx.platformLink.deleteMany({ where: { localId: companyId, kind: { in: ["tenant", PLATFORM_SETUP_KIND] } } });
-      await tx.company.delete({ where: { id: companyId } });
-    });
-  } else if (undo === "delete") {
-    await db.platformLink.deleteMany({ where: { localId: companyId, kind: "tenant" } });
-  } else if (undo === "clear") {
-    await db.platformLink.updateMany({ where: { localId: companyId, kind: "tenant" }, data: { platformId: null } });
   }
 }
 
 /**
- * The admin's Fleet user, in the transaction: the one with their Figbloom sub, else the one with their email (linked
- * now), else a new one. Null when their email's user is linked to a different Figbloom account.
+ * The platform refused the link back for good: a company set-up made for this platform company that was never linked
+ * and has nobody in it is deleted with its mark (whichever delivery made it). Anything else is left as it is.
+ */
+async function dropUnlinkedCompany(db, companyId, tenantId) {
+  await db.$transaction(async (tx) => {
+    const mark = await tx.platformLink.findUnique({ where: { kind_localId: { kind: PLATFORM_SETUP_KIND, localId: companyId } } });
+    if (mark?.platformId !== tenantId || (await tenantOfCompany(tx, companyId))) return;
+    if (await tx.membership.findFirst({ where: { companyId }, select: { id: true } })) return;
+    await tx.platformLink.deleteMany({ where: { localId: companyId, kind: { in: [PLATFORM_SETUP_KIND] } } });
+    await tx.company.delete({ where: { id: companyId } });
+  });
+}
+
+/**
+ * The admin's Fleet user, in the transaction: the one with their Figbloom sub, else a new one. A Fleet user who already
+ * has the email but not this sub is used (and linked) only when the platform made the Figbloom account just now
+ * (account.created): an existing account's email may not be verified, and linking on it could hand that Fleet user to
+ * whoever made it. -> { user } | { leftOut: reason }
  */
 async function adminUser(tx, admin, account, hashPassword) {
   const fields = { id: true, fullName: true, email: true };
   const bySub = await tx.user.findUnique({ where: { identitySub: account.sub }, select: fields });
-  if (bySub) return { ...bySub, linkedNow: false };
+  if (bySub) return { user: { ...bySub, linkedNow: false } };
   const byEmail = await tx.user.findUnique({ where: { email: admin.email }, select: { ...fields, identitySub: true } });
   if (byEmail) {
-    if (byEmail.identitySub && byEmail.identitySub !== account.sub) return null;
-    if (!byEmail.identitySub) await tx.user.update({ where: { id: byEmail.id }, data: { identitySub: account.sub } });
-    return { id: byEmail.id, fullName: byEmail.fullName, email: byEmail.email, linkedNow: !byEmail.identitySub };
+    if (byEmail.identitySub) return { leftOut: "email_is_another_figbloom_account" };
+    if (account.created !== true) return { leftOut: "email_not_proven" };
+    await tx.user.update({ where: { id: byEmail.id }, data: { identitySub: account.sub } });
+    return { user: { id: byEmail.id, fullName: byEmail.fullName, email: byEmail.email, linkedNow: true } };
   }
   const user = await tx.user.create({
     data: {
@@ -213,15 +232,15 @@ async function adminUser(tx, admin, account, hashPassword) {
     },
     select: fields,
   });
-  return { ...user, linkedNow: true };
+  return { user: { ...user, linkedNow: true } };
 }
 
-/** Whether at least one admin can be linked (adminUser would not refuse them). Reads only. */
+/** Whether at least one admin can join (adminUser would not leave them out). Reads only. */
 async function anyUsable(db, accounts) {
   for (const { admin, account } of accounts) {
     if (await db.user.findUnique({ where: { identitySub: account.sub }, select: { id: true } })) return true;
     const byEmail = await db.user.findUnique({ where: { email: admin.email }, select: { identitySub: true } });
-    if (!byEmail || !byEmail.identitySub || byEmail.identitySub === account.sub) return true;
+    if (!byEmail || (!byEmail.identitySub && account.created === true)) return true;
   }
   return false;
 }
@@ -315,16 +334,19 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
   const findAccount =
     deps.findAccount ??
     (async (email, name) => {
-      const { user_sub: sub } = await client.createUser({ email, name });
-      return { sub };
+      const { user_sub: sub, created } = await client.createUser({ email, name });
+      return { sub, created: created === true };
     });
 
   const name = companyNameOf(e);
   if (!name) throw new EventRejectedError("The company has no name.");
-  let companyId = await existingCompany(db, e);
+  const existing = await existingCompany(db, e);
+  let companyId = existing?.id ?? null;
   let created = !companyId;
+  // a new company, or one an earlier try made and never linked: it needs an admin
+  const fresh = created || !!existing?.unlinked;
   const admins = adminsInOrder(e.admins);
-  if (created && !admins.length) throw new EventRejectedError("No admin to add: a new Fleet company needs one.");
+  if (fresh && !admins.length) throw new EventRejectedError("No admin to add: a new Fleet company needs one.");
 
   // everyone's Figbloom account first (found by email; made only if there is none), so a failure leaves nothing
   // half-made here and the platform retries
@@ -336,11 +358,10 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
   }
   // a new company must get at least one admin: refused before anything is made when every admin's email belongs to a
   // Fleet user linked to a different Figbloom account
-  if (created && !(await anyUsable(db, accounts))) {
-    throw new EventRejectedError("Every admin's email belongs to another Figbloom account in Fleet.", 409);
+  if (fresh && !(await anyUsable(db, accounts))) {
+    throw new EventRejectedError("No admin can join: each admin's email belongs to a Fleet user that can't be linked to their Figbloom account.", 409);
   }
 
-  let undo = null;
   if (!companyId) {
     const settings = await getSettings();
     const plan = settings.defaultPlan ?? "trial";
@@ -348,43 +369,48 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
     const made = await db.$transaction(async (tx) => {
       // one company per platform company, even with two deliveries at the same moment
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`fleet-setup:${e.tenantId}`}))::text AS locked`;
-      const already = await companyForTenant(tx, e.tenantId);
+      const already = (await companyForTenant(tx, e.tenantId)) ?? (await companyMadeFor(tx, e.tenantId));
       if (already) return { id: already, created: false };
       const company = await tx.company.create({
         data: { name: name.slice(0, 200), slug: await uniqueSlug(name), status: "active", industry: "other", subscriptionPlan: plan, trialEndsAt },
         select: { id: true },
       });
-      await tx.platformLink.create({ data: { kind: "tenant", localId: company.id, platformId: e.tenantId } });
+      // only the mark for now: the tenant link is written once the platform has accepted the link back
       await tx.platformLink.create({ data: { kind: PLATFORM_SETUP_KIND, localId: company.id, platformId: e.tenantId } });
       return { id: company.id, created: true };
     });
     companyId = made.id;
     created = made.created;
   } else {
-    undo = await linkTenantHere(db, companyId, e.tenantId);
+    await checkLinkable(db, companyId, e.tenantId);
   }
 
-  // tell the platform which Fleet company this is (an upsert there), before anyone is added or emailed; a lasting
-  // refusal takes back what this delivery wrote here
+  // tell the platform which Fleet company this is (an upsert there), before anyone is added or emailed; the local
+  // tenant link only once it has accepted. A lasting refusal drops a company made for it that was never linked (this
+  // delivery's, or one an earlier delivery made before a timeout)
   const company = await db.company.findUnique({ where: { id: companyId }, select: { slug: true } });
   try {
     await orRejected(() =>
       client.linkTenant(e.tenantId, { local_tenant_id: companyId, ...(PLATFORM_SLUG.test(company?.slug ?? "") ? { local_slug: company.slug } : {}) })
     );
   } catch (err) {
-    if (err instanceof EventRejectedError) await undoLocalLink(db, companyId, { created, undo });
+    if (err instanceof EventRejectedError && (created || existing?.unlinked)) await dropUnlinkedCompany(db, companyId, e.tenantId);
     throw err;
   }
+  await writeTenantLink(db, companyId, e.tenantId);
+  if (existing?.unlinked) created = true; // made by an earlier try of this set-up, finished now
 
   // the admins; someone already in the company keeps what they have
   const added = [];
+  const leftOut = [];
   for (const { admin, account } of accounts) {
     const join = () =>
       db.$transaction(async (tx) => {
-        const user = await adminUser(tx, admin, account, hashPassword);
-        if (!user) return null;
+        const found = await adminUser(tx, admin, account, hashPassword);
+        if (found.leftOut) return { leftOut: found.leftOut };
+        const { user } = found;
         const member = await tx.membership.findUnique({ where: { userId_companyId: { userId: user.id, companyId } }, select: { id: true } });
-        if (member) return null;
+        if (member) return { leftOut: "already_in_company" };
         const hasOwner = await tx.membership.findFirst({ where: { companyId, role: "COMPANY_OWNER" }, select: { id: true } });
         const role = hasOwner ? "ADMIN" : "COMPANY_OWNER";
         await tx.membership.create({ data: { userId: user.id, companyId, role, adminAccess: role === "ADMIN" ? "full" : null, status: "active" } });
@@ -402,13 +428,16 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
       if (isUniqueViolation(err)) return join();
       throw err;
     });
-    if (joined) {
+    if (joined.leftOut) {
+      leftOut.push({ email: admin.email, reason: joined.leftOut });
+      if (joined.leftOut !== "already_in_company") {
+        log.warn(`[platform] ${MODULE_ENABLED}: an admin of ${e.tenantId} was left out (${joined.leftOut}): their email belongs to a Fleet user that isn't linked to their Figbloom account`);
+      }
+    } else {
       added.push(joined);
       // to Figbloom HR (only with HR_INTEGRATION_ENABLED on) and, once their account is linked, every company they are in
       await enqueueStaffSync(db, joined.id, companyId, { env });
       if (joined.linkedNow) await enqueueUserMembers(db, joined.id, { env });
-    } else {
-      log.warn(`[platform] ${MODULE_ENABLED}: an admin of ${e.tenantId} was left out (already in the company, or their email is another Figbloom account's)`);
     }
   }
 
@@ -419,5 +448,5 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
 
   await recordDelivery(db, deliveryId, e, companyId, created ? "created" : "updated");
   log.log?.(`[platform] ${MODULE_ENABLED}: company ${companyId} ${created ? "set up" : "updated"} for ${e.tenantId} (${added.length} admin(s) added)`);
-  return { result: created ? "created" : "updated", companyId, added: added.map((a) => a.email) };
+  return { result: created ? "created" : "updated", companyId, added: added.map((a) => a.email), leftOut };
 }

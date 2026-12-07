@@ -12,7 +12,7 @@ import { PlatformError } from "./client.js";
 import { organizationBody, tenantBody, platformStatusOf } from "./outbox.js";
 import { loadCompanyForSync, recordPlatformLink, enqueueCompanySync } from "./store.js";
 import { applyPlatformDecision } from "./decisions.js";
-import { enqueueCompanyMembers } from "./members.js";
+import { recordTenantLink } from "./members.js";
 
 const PAGE = 200;
 
@@ -67,10 +67,8 @@ export async function backfillCompany(db, client, id, { dryRun = false } = {}) {
     entry.platformOrganizationStatus = org?.status;
     await recordPlatformLink(db, "organization", id, org?.organization_id ?? null);
     const tenant = await client.putTenant(id, tenantBody(company));
-    // linked for the first time: its people are queued for the ERP portal (PLATFORM_MEMBERS), before the link is written
-    const before = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: id } } });
-    if (!before?.platformId) await enqueueCompanyMembers(db, id);
-    await recordPlatformLink(db, "tenant", id, tenant?.tenant_id ?? tenant?.id ?? null);
+    // the link and, linked for the first time, its people for the ERP portal (PLATFORM_MEMBERS), in one transaction
+    await recordTenantLink(db, id, tenant?.tenant_id ?? tenant?.id ?? null);
   } catch (err) {
     entry.result = "error";
     entry.error = err?.message || String(err);

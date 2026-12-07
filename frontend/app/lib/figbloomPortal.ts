@@ -153,6 +153,25 @@ export function safeNext(value: string | null | undefined): string | null {
   }
 }
 
+/**
+ * A page to come back to after signing in (the dashboard's own rule, AuthContext isSafeReturnPath): safeNext's rule,
+ * and never a sign-in page, checked on the normalised path (so "/x/../login" or "/%2E/login" can't slip through).
+ */
+export function isSafeReturn(path: string | null | undefined): path is string {
+  const normalised = path ? safeNext(path) : null;
+  if (!normalised) return false;
+  return !/^\/(login|register|forgot-password|reset-password|auth)(\/|\?|$)/i.test(normalised);
+}
+
+/**
+ * Whether a sign-out ends with the portal's sign-out: with the bar on, for every sign-out a person asks for (not a
+ * timeout), except Figbloom staff's (the staff pool, their own area, or a support view): the portal never had their
+ * session, and their own staff sign-in must end.
+ */
+export function portalSignOutWanted(s: { timeout: boolean; bar: boolean; pool: string | null; supportView: boolean; figbloomStaff: boolean }): boolean {
+  return !s.timeout && s.bar && s.pool !== "staff" && !s.supportView && !s.figbloomStaff;
+}
+
 /** Whether the link came from Figbloom: ?figbloom_company=<id> (the portal and the bar) or ?figbloom=1. */
 export function cameFromFigbloom(url: URL): boolean {
   return !!url.searchParams.get("figbloom_company")?.trim() || url.searchParams.get("figbloom") === "1";

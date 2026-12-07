@@ -129,8 +129,13 @@ export async function switchTarget(db, { claims, currentUserId, request }) {
     if (!companyId || !(await accountThatCanGetIn(db, claims.sub, { companyId }))) return { refused: "no_access" };
     return { user, companyId };
   }
-  if (!(await accountThatCanGetIn(db, claims.sub))) return { refused: "no_access" };
-  return { user, companyId: typeof request.companyId === "string" ? request.companyId : null };
+  if (!user || (user.status && user.status !== "active")) return { refused: "no_access" };
+  const usable = await usableWebMemberships(db, user.id);
+  if (!usable.length) return { refused: "no_access" };
+  // the page's company only when the new account can work there (a refused or foreign company would block the sign-in);
+  // otherwise null, and the sign-in picks the account's own company
+  const companyId = typeof request.companyId === "string" && usable.some((m) => m.companyId === request.companyId) ? request.companyId : null;
+  return { user, companyId };
 }
 
 // The switch part of an exchange body, checked, or null.

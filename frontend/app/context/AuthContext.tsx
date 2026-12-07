@@ -16,8 +16,9 @@ import {
   cachedFigbloomSettings,
   clearFlag,
   loadFigbloomSettings,
+  isSafeReturn,
   portalSignOutUrl,
-  safeNext,
+  portalSignOutWanted,
   setFlag,
   SWITCH_PAUSE_COOKIE,
 } from "../lib/figbloomPortal";
@@ -93,9 +94,7 @@ const AuthContext = createContext<AuthContextType | null>(null);
 // Only this site's own pages are allowed as a place to return to after
 // signing in (no "//evil.example" or full URLs), and never the sign-in pages.
 export function isSafeReturnPath(path: string | null | undefined): path is string {
-  // the same rule as the portal's return paths (no control characters or backslashes, this site only)
-  if (!path || safeNext(path) === null) return false;
-  return !/^\/(login|register|forgot-password|reset-password|auth)(\/|\?|$)/.test(path);
+  return isSafeReturn(path);
 }
 
 export function AuthProvider({ children }: { children: ReactNode }) {
@@ -373,6 +372,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }
 
   function logout(options?: { returnTo?: string }) {
+    // Figbloom staff, in their own area or in a support view: never the portal's sign-out (below)
+    const supportView = !!localStorage.getItem(STAFF_SESSION_KEY) || !!user?.support;
+    const figbloomStaff = !!user?.isPlatformAdmin || user?.role === "PLATFORM_ADMIN";
     // Signing out of a support view signs the staff member out too.
     if (localStorage.getItem(STAFF_SESSION_KEY)) {
       const sessionId = user?.support?.sessionId;
@@ -385,10 +387,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // With the Figbloom bar on, every sign-out a person asks for ends with the
     // portal's sign-out (it ends the portal's session and Figbloom's), whatever
     // the session was: Figbloom, Fleet's own password, or none of Figbloom's.
-    // Figbloom staff (the staff pool) keep the staff pool's sign-out: the
-    // portal never had their session, and their staff sign-in must end.
+    // Figbloom staff keep their own sign-out (the staff pool's, or Fleet's):
+    // in their area, in a support view, or signed in through the staff pool.
+    // The portal never had their session, and their staff sign-in must end.
     const settings = cachedFigbloomSettings();
-    const viaPortal = !options?.returnTo && !!settings?.bar && pool !== "staff";
+    const viaPortal = portalSignOutWanted({ timeout: !!options?.returnTo, bar: !!settings?.bar, pool, supportView, figbloomStaff });
     const refreshToken = localStorage.getItem("refreshToken");
     if (refreshToken) {
       // Best-effort — revoke the refresh token server-side so it can't be

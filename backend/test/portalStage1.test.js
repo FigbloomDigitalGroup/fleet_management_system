@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey, waitSeconds } from "../lib/platform/members.js";
+import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey, waitSeconds, recordTenantLink } from "../lib/platform/members.js";
 import { checkTenantLinkIndex } from "../lib/platform/store.js";
 import { processQueue } from "../lib/platform/outbox.js";
 import { PlatformError } from "../lib/platform/client.js";
@@ -162,7 +162,7 @@ test("the outbox: member rows, a wait that isn't a failure, a version bumped dur
       return { sent: true };
     },
     sendAddedEmail: async () => ({ sent: true }),
-    beforeTenantLink: async (id) => order.push(["people", id]),
+    recordTenantLink: async (id, platformId) => order.push(["tenant link and people", id, platformId]),
   });
   assert.equal(queue.state[0].doneAt, null); // sent again with the newer state
   assert.equal(queue.state[1].retryIn, 60);
@@ -172,7 +172,7 @@ test("the outbox: member rows, a wait that isn't a failure, a version bumped dur
   assert.equal(report.waiting, 1);
   assert.ok(queue.state[2].doneAt);
   assert.ok(!order.some(([, id]) => id === "pm"), "a platform-made company is never registered");
-  assert.deepEqual(order, [["org", "c2"], ["link", "organization", "c2"], ["tenant", "c2"], ["people", "c2"], ["link", "tenant", "c2"]]);
+  assert.deepEqual(order, [["org", "c2"], ["link", "organization", "c2"], ["tenant", "c2"], ["tenant link and people", "c2", "t-c2"]]);
   assert.ok(queue.state[4].doneAt);
 });
 
@@ -299,7 +299,7 @@ function setUpDb({ companies = [], users = [], memberships = [], links = [] } = 
         }
         return { ...m };
       },
-      findFirst: async ({ where }) => s.memberships.find((m) => m.companyId === where.companyId && m.role === where.role) ?? null,
+      findFirst: async ({ where }) => s.memberships.find((m) => m.companyId === where.companyId && (!where.role || m.role === where.role)) ?? null,
       findMany: async ({ where }) => s.memberships.filter((m) => (!where.companyId || m.companyId === where.companyId) && (!where.userId || m.userId === where.userId)),
       create: async ({ data }) => {
         if (s.memberships.some((m) => m.userId === data.userId && m.companyId === data.companyId)) throw unique("membership");
@@ -335,13 +335,14 @@ function setUpDeps(db, extra = {}) {
       client: {
         async linkTenant(tenantId, body) {
           calls.links.push([tenantId, body, calls.emails.length]);
-          if (extra.linkFails) throw extra.linkFails;
+          const fail = Array.isArray(extra.linkFails) ? extra.linkFails.shift() : extra.linkFails;
+          if (fail) throw fail;
         },
       },
       findAccount: async (email) => {
         calls.accounts.push(email);
         if (extra.accountFails) throw extra.accountFails;
-        return { sub: subs[email] ?? "cccccccc-cccc-4ccc-8ccc-cccccccccccc" };
+        return { sub: subs[email] ?? "cccccccc-cccc-4ccc-8ccc-cccccccccccc", created: (extra.createdNow ?? []).includes(email) };
       },
       getSettings: async () => ({ defaultPlan: "trial", trialDays: 14 }),
       uniqueSlug: async () => "acme",
@@ -377,7 +378,7 @@ test("set-up makes an active company from the profile, the owner first as owner,
   assert.equal(calls.emails.length, 2);
 });
 
-test("set-up of a company Fleet has: the name is kept, an existing member keeps their role, an email linked to another account is left out", async () => {
+test("set-up of a company Fleet has: the name is kept, an existing member keeps their role, an email linked to another account is left out, an unproven email is never linked", async () => {
   const db = setUpDb({
     companies: [{ id: "c1", name: "Fleet's own name", slug: "fleets-own" }],
     users: [
@@ -388,12 +389,57 @@ test("set-up of a company Fleet has: the name is kept, an existing member keeps 
     links: [{ kind: "tenant", localId: "c1", platformId: T1 }],
   });
   const { deps, calls } = setUpDeps(db);
-  await setUpFromPlatform("d1", parseModuleEnabled(event()), deps);
+  const result = await setUpFromPlatform("d1", parseModuleEnabled(event()), deps);
   assert.equal(db.s.companies[0].name, "Fleet's own name");
   assert.equal(db.s.memberships.length, 1);
   assert.equal(db.s.memberships[0].role, "OPERATOR");
-  assert.equal(db.s.users[0].identitySub, SUB_A, "linked by email when it had no Figbloom account");
+  // the platform found an existing Figbloom account and can't say its email is verified: never linked by email
+  assert.equal(db.s.users[0].identitySub, null);
+  assert.deepEqual(result.leftOut, [
+    { email: "owner@acme.test", reason: "email_not_proven" },
+    { email: "second@acme.test", reason: "email_is_another_figbloom_account" },
+  ]);
   assert.equal(calls.emails.length, 0);
+});
+
+test("set-up links a Fleet user by email only to a Figbloom account the platform made just now", async () => {
+  const db = setUpDb({ users: [{ id: "u1", email: "owner@acme.test", identitySub: null, fullName: "O", status: "active" }] });
+  const result = await setUpFromPlatform("d1", parseModuleEnabled(event({ admins: [{ email: "owner@acme.test", role: "owner" }] })), setUpDeps(db, { createdNow: ["owner@acme.test"] }).deps);
+  assert.equal(result.result, "created");
+  assert.equal(db.s.users[0].identitySub, SUB_A);
+  assert.equal(db.s.memberships[0].role, "COMPANY_OWNER");
+});
+
+test("a new company whose only admin's email is an unlinked Fleet user and an existing Figbloom account is refused before anything is made", async () => {
+  const db = setUpDb({ users: [{ id: "u1", email: "owner@acme.test", identitySub: null, fullName: "O", status: "active" }] });
+  await assert.rejects(setUpFromPlatform("d1", parseModuleEnabled(event({ admins: [{ email: "owner@acme.test", role: "owner" }] })), setUpDeps(db).deps), (e) => e.status === 409);
+  assert.equal(db.s.companies.length, 0);
+  assert.equal(db.s.users[0].identitySub, null);
+});
+
+test("the local tenant link is written only after the platform accepts; a timeout, then a lasting refusal, drops the unlinked company", async () => {
+  const db = setUpDb();
+  const { deps } = setUpDeps(db, { linkFails: [new PlatformError("timed out", 0, "unreachable"), new PlatformError("taken", 409, "local_id_linked_elsewhere")] });
+  await assert.rejects(setUpFromPlatform("d1", parseModuleEnabled(event()), deps), PlatformError);
+  assert.equal(db.s.companies.length, 1, "made, waiting for the link back");
+  assert.ok(!db.s.links.some((l) => l.kind === "tenant"), "no local tenant link before the platform accepts");
+  assert.equal(db.s.memberships.length, 0, "nobody added before the link back");
+  // the platform's retry (another delivery id) finds that company, and the platform now refuses for good
+  await assert.rejects(setUpFromPlatform("d2", parseModuleEnabled(event()), deps), (e) => e instanceof EventRejectedError && e.status === 409);
+  assert.equal(db.s.companies.length, 0);
+  assert.equal(db.s.links.length, 0);
+});
+
+test("a timeout, then success, finishes the company the first try made (no second company)", async () => {
+  const db = setUpDb();
+  const { deps, calls } = setUpDeps(db, { linkFails: [new PlatformError("timed out", 0, "unreachable")] });
+  await assert.rejects(setUpFromPlatform("d1", parseModuleEnabled(event()), deps), PlatformError);
+  const result = await setUpFromPlatform("d2", parseModuleEnabled(event()), deps);
+  assert.equal(result.result, "created");
+  assert.equal(db.s.companies.length, 1);
+  assert.ok(db.s.links.some((l) => l.kind === "tenant" && l.platformId === T1 && l.localId === result.companyId));
+  assert.equal(db.s.memberships.length, 2);
+  assert.equal(calls.emails.length, 2);
 });
 
 test("set-up refusals: another platform company's Fleet company, no admins for a new company, a lasting platform refusal; the platform away is retried", async () => {
@@ -409,7 +455,7 @@ test("set-up refusals: another platform company's Fleet company, no admins for a
   );
   assert.equal(refused.s.deliveries.length, 0, "not recorded: nothing was applied for good");
   assert.equal(refused.s.companies.length, 0, "the company made by this delivery is taken back");
-  assert.equal(refused.s.links.length, 0, "and its links");
+  assert.equal(refused.s.links.length, 0, "and its mark");
   assert.equal(refused.s.memberships.length, 0, "nobody was added");
 
   // a company Fleet had, linked here just now: only that link is taken back
@@ -418,8 +464,8 @@ test("set-up refusals: another platform company's Fleet company, no admins for a
     setUpFromPlatform("d", parseModuleEnabled(event({}, { tenant_local_id: "c1" })), setUpDeps(had, { linkFails: new PlatformError("x", 403, "forbidden") }).deps),
     EventRejectedError
   );
-  assert.equal(had.s.companies.length, 1);
-  assert.equal(had.s.links.length, 0);
+  assert.equal(had.s.companies.length, 1, "a company Fleet had is never deleted");
+  assert.equal(had.s.links.length, 0, "and no local link was written");
 
   const away = setUpDb();
   await assert.rejects(setUpFromPlatform("d", parseModuleEnabled(event()), setUpDeps(away, { accountFails: new PlatformError("down", 503, "x") }).deps), PlatformError);
@@ -542,7 +588,8 @@ test("the switch at the exchange: never a new account or the same person; a link
   assert.equal((await switchTarget(db, { claims: { sub: SUB_A }, currentUserId: "ua", request: { mode: "any" } })).refused, "same_account");
   const any = await switchTarget(db, { claims: { sub: SUB_B }, currentUserId: "ua", request: { mode: "any", companyId: "c1" } });
   assert.equal(any.user.id, "ub");
-  assert.equal(any.companyId, "c1"); // finishSignIn then lands in the new account's own company
+  assert.equal(any.companyId, null, "not the page's company (ub isn't in it): the sign-in picks ub's own");
+  assert.equal((await switchTarget(db, { claims: { sub: SUB_B }, currentUserId: "ua", request: { mode: "any", companyId: "c2" } })).companyId, "c2");
   assert.equal((await switchTarget(db, { claims: { sub: SUB_B }, currentUserId: "ua", request: { mode: "link", company: T1 } })).refused, "no_access");
   assert.equal((await switchTarget(db, { claims: { sub: SUB_B }, currentUserId: "ua", request: { mode: "link", company: T2 } })).companyId, "c2");
   assert.equal(readSwitchRequest({ mode: "link" }), null);
@@ -594,4 +641,47 @@ test("?figbloom_company= is off unless FIGBLOOM_COMPANY_LINKS (or FIGBLOOM_BAR) 
   } finally {
     process.env = before;
   }
+});
+
+test("an any switch never passes on a page company that is refused (suspended) for the new account", async () => {
+  const db = portalDb({
+    ...people,
+    memberships: [...people.memberships, { userId: "ub", companyId: "c3", role: "ADMIN", status: "active", companyStatus: "suspended" }],
+  });
+  const target = await switchTarget(db, { claims: { sub: SUB_B }, currentUserId: "ua", request: { mode: "any", companyId: "c3" } });
+  assert.equal(target.user.id, "ub");
+  assert.equal(target.companyId, null);
+});
+
+test("the tenant link and the first queueing of the company's people happen in one transaction", async () => {
+  const state = { links: [], queued: [] };
+  const make = (failQueue) => {
+    const db = {
+      async $transaction(fn) {
+        const snap = structuredClone(state);
+        try {
+          return await fn(db);
+        } catch (err) {
+          Object.assign(state, snap);
+          throw err;
+        }
+      },
+      platformLink: {
+        findUnique: async ({ where }) => state.links.find((l) => l.kind === where.kind_localId.kind && l.localId === where.kind_localId.localId) ?? null,
+        upsert: async ({ create }) => state.links.push(create),
+      },
+      membership: { findMany: async () => [{ userId: "u1" }, { userId: "u2" }] },
+      $executeRaw: async (_s, ...values) => {
+        if (failQueue) throw new Error("db went away");
+        state.queued.push(values[1]);
+      },
+    };
+    return db;
+  };
+  const env = { PLATFORM_MEMBERS: "on" };
+  await assert.rejects(recordTenantLink(make(true), "c1", T1, { env }));
+  assert.deepEqual(state, { links: [], queued: [] }, "a failure part-way leaves neither, so the retry does both");
+  await recordTenantLink(make(false), "c1", T1, { env });
+  assert.equal(state.links.length, 1);
+  assert.deepEqual(state.queued, ["u1:c1", "u2:c1"]);
 });

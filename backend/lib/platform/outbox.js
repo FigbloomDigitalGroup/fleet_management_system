@@ -68,8 +68,8 @@ function isOutage(err) {
  *                throw RetryLater to wait (for the company's link) without counting as a failure
  *   sendAddedEmail  optional (row) -> { sent }: an "added_email" row, the "You've been added" email owed to
  *                someone set-up from the platform made an admin (lib/platform/moduleEnabled.js)
- *   beforeTenantLink  optional (companyId): runs just before a company's tenant link is written (the company's
- *                people are queued then, before the link, so a failure part-way is redone on the retry)
+ *   recordTenantLink  optional (companyId, platformId): writes the tenant link instead of recordLink, queueing the
+ *                company's people in the same transaction the first time (lib/platform/members.js)
  *
  * A company set up from the platform (loadCompany answers platformMade: true) is never registered by Fleet: the
  * platform made it, and registering it again would make a second platform organisation.
@@ -84,7 +84,7 @@ export async function processQueue({
   sendStaff,
   sendMember,
   sendAddedEmail,
-  beforeTenantLink,
+  recordTenantLink,
   limit = 50,
   log = console,
 }) {
@@ -120,8 +120,9 @@ export async function processQueue({
       const org = await client.putOrganization(company.id, organizationBody(company));
       await recordLink("organization", company.id, org?.organization_id ?? null);
       const tenant = await client.putTenant(company.id, tenantBody(company));
-      if (beforeTenantLink) await beforeTenantLink(company.id);
-      await recordLink("tenant", company.id, tenant?.tenant_id ?? tenant?.id ?? null);
+      const tenantId = tenant?.tenant_id ?? tenant?.id ?? null;
+      if (recordTenantLink) await recordTenantLink(company.id, tenantId);
+      else await recordLink("tenant", company.id, tenantId);
       // false: it changed while on its way and is handed back to be sent again
       await queue.done(row.id, row.version);
       report.sent++;
