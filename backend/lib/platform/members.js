@@ -31,8 +31,15 @@ import { PlatformError } from "./client.js";
 import { platformMembersEnabled } from "./settings.js";
 
 export const MEMBER_KIND = "member";
-// The company is still being registered: try the report again in a minute.
+// The company is still being registered: the report waits 1, 2, 4 ... minutes, at most 30. Once the company's own
+// registration has failed (its row has a lastError), it waits the longest straight away: the company's own retries
+// are what will fix it.
 export const WAIT_FOR_LINK_SECONDS = 60;
+export const MAX_WAIT_SECONDS = 30 * 60;
+export function waitSeconds(waits, companyFailing = false) {
+  if (companyFailing) return MAX_WAIT_SECONDS;
+  return Math.min(MAX_WAIT_SECONDS, WAIT_FOR_LINK_SECONDS * 2 ** Math.max(0, Number(waits) || 0));
+}
 
 export const memberKey = (userId, companyId) => `${userId}:${companyId}`;
 export function parseMemberKey(localId, rowCompanyId = null) {
@@ -71,8 +78,8 @@ export function memberReport(person) {
  * One "member" outbox row as PUT .../members. deps:
  *   client       a PlatformClient (putMember)
  *   loadMember   (userId, companyId) -> { identitySub, userStatus, membership } | null
- *   companyLink  (companyId) -> { linked: boolean, pending: boolean }: whether the
- *                company is on the platform yet, and whether its registration is queued
+ *   companyLink  (companyId) -> { linked, pending, failing }: whether the company is on the platform yet,
+ *                whether its registration is queued, and whether that registration has failed (lastError)
  * -> { sent: true } | { sent: false, skipped } ; throws RetryLater to wait for the link.
  */
 export async function sendMemberRow(row, { client, loadMember, companyLink }) {
@@ -82,7 +89,7 @@ export async function sendMemberRow(row, { client, loadMember, companyLink }) {
   if (!report) return { sent: false, skipped: "not_on_figbloom" };
   const link = await companyLink(companyId);
   if (!link.linked) {
-    if (link.pending) throw new RetryLater(`company ${companyId} is not on the platform yet`, WAIT_FOR_LINK_SECONDS);
+    if (link.pending) throw new RetryLater(`waiting: company ${companyId} is not on the platform yet`, waitSeconds(row.waits, link.failing));
     return { sent: false, skipped: "not_linked" };
   }
   try {
@@ -113,6 +120,7 @@ export async function enqueueMemberSync(db, userId, companyId, { env = process.e
                              THEN LEAST("PlatformSyncQueue"."nextAttemptAt", EXCLUDED."nextAttemptAt")
                              ELSE EXCLUDED."nextAttemptAt" END,
       "lastError" = CASE WHEN "PlatformSyncQueue"."doneAt" IS NULL THEN "PlatformSyncQueue"."lastError" ELSE NULL END,
+      "waits" = CASE WHEN "PlatformSyncQueue"."doneAt" IS NULL THEN "PlatformSyncQueue"."waits" ELSE 0 END,
       "doneAt" = NULL`;
   return true;
 }
@@ -162,7 +170,8 @@ export async function loadMemberForSync(db, userId, companyId) {
 // platform's id), and whether its registration is waiting in the outbox.
 export async function companyLinkState(db, companyId) {
   const link = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: String(companyId) } } });
-  if (link?.platformId) return { linked: true, pending: false };
+  if (link?.platformId) return { linked: true, pending: false, failing: false };
   const queued = await db.platformSyncQueue.findUnique({ where: { kind_localId: { kind: "company", localId: String(companyId) } } });
-  return { linked: false, pending: !!queued && !queued.doneAt };
+  const pending = !!queued && !queued.doneAt;
+  return { linked: false, pending, failing: pending && !!queued.lastError };
 }

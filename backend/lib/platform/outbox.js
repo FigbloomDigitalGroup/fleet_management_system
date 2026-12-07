@@ -131,8 +131,9 @@ export async function processQueue({
     } catch (err) {
       const message = err?.message || String(err);
       if (Number.isFinite(err?.retryInSeconds)) {
-        // waiting for something else (a member report for a company not linked yet): not a failure
-        await queue.failed(row.id, message, err.retryInSeconds);
+        // waiting for something else (a member report for a company not linked yet): not a failure, not an attempt
+        if (queue.wait) await queue.wait(row.id, message, err.retryInSeconds);
+        else await queue.failed(row.id, message, err.retryInSeconds);
         report.waiting = (report.waiting ?? 0) + 1;
         continue;
       }

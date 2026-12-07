@@ -19,3 +19,7 @@ BEGIN
       WHERE "kind" = 'tenant' AND "platformId" IS NOT NULL;
   END IF;
 END $$;
+
+-- How many times an outbox row has waited for something else (a member report for a company not on the platform yet):
+-- the wait backs off with it, and a wait isn't counted as a failed attempt. Additive, with a default.
+ALTER TABLE "PlatformSyncQueue" ADD COLUMN IF NOT EXISTS "waits" INTEGER NOT NULL DEFAULT 0;

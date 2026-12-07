@@ -126,3 +126,40 @@ test("the bar's account mismatch: taken over only for this session's account, ou
   assert.deepEqual(notices, ["refused", "failed"]);
   assert.equal(s.m.size, 0);
 });
+
+test("return paths: control characters and backslashes anywhere are refused (the browser would make //evil of them)", () => {
+  for (const bad of ["/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "/\u0000/x", "/\u007f/x", "//evil.com", "/\\evil.com", "/a\\b", "https://evil.com", ""]) {
+    assert.equal(p.safeNext(bad), null, JSON.stringify(bad));
+  }
+  assert.equal(p.safeNext(new URLSearchParams("next=%2F%09%2Fevil.com").get("next")), null);
+  assert.equal(p.safeNext("/%09/evil.com"), "/%09/evil.com");
+  assert.equal(p.safeNext("/company/trips?x=1#h"), "/company/trips?x=1");
+  // the start route never puts one in its Location
+  for (const next of ["%2F%09%2Fevil.com", "%2F%0D%2Fevil.com", "%2F%0A%2Fevil.com", "%2F%5Cevil.com"]) {
+    const res = p.startAnswer(req(`/auth/figbloom/start?auto=1&next=${next}`), true);
+    assert.equal(res.headers.get("location"), "/auth/figbloom/go?auto=1", next);
+    const off = p.startAnswer(req(`/auth/figbloom/start?auto=1&switch=any&next=${next}`), false);
+    assert.equal(off.headers.get("location"), "/dashboard", next);
+  }
+  assert.equal(p.returnPathFor(u("/login?next=%2F%09%2Fevil.com")), "/dashboard");
+});
+
+test("a switch with Figbloom sign-in off in this dashboard goes back to the page, never /login", () => {
+  assert.equal(p.startAnswer(req("/auth/figbloom/start?auto=1&switch=any&next=%2Fcompany%2Ftrips"), false).headers.get("location"), "/company/trips");
+  assert.equal(p.startAnswer(req(`/auth/figbloom/start?auto=1&switch=link&company=${T}`), false).headers.get("location"), "/dashboard");
+  assert.equal(p.startAnswer(req("/auth/figbloom/start?auto=1&next=%2Fx"), false).headers.get("location"), "/login?next=%2Fx");
+});
+
+test("after a company switch: the same page in the new role's area, the team page mapped, else the dashboard", () => {
+  assert.equal(p.samePageInArea("/company/vehicles/v1?tab=2", "admin"), "/admin/vehicles/v1?tab=2");
+  assert.equal(p.samePageInArea("/company/admins", "admin"), "/admin/team");
+  assert.equal(p.samePageInArea("/admin/team", "company"), "/company/admins");
+  assert.equal(p.samePageInArea("/admin/trips", "admin"), "/admin/trips");
+  assert.equal(p.samePageInArea("/company/unknown-page", "admin"), null);
+  assert.equal(p.samePageInArea("/no-fleet", "company"), null);
+  assert.equal(p.samePageInArea("/company/trips", "driver"), null);
+});
+
+test("settings: company links are off unless the API says so", () => {
+  assert.equal(p.FIGBLOOM_OFF.companyLinks, false);
+});

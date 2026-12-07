@@ -4,6 +4,7 @@
 // switch it on:
 //
 //   FIGBLOOM_BAR=on            the Figbloom bar across the top, and every sign-out ends with the portal's sign-out
+//   FIGBLOOM_COMPANY_LINKS=on  ?figbloom_company= on a signed-in page opens that company (also on with FIGBLOOM_BAR)
 //   FIGBLOOM_AUTO_SIGN_IN      sign-in without a click: on whenever COGNITO_SIGN_IN=on, "off" stops it
 //   FIGBLOOM_PORTAL_URL        the portal's address (default https://erp.figbloom.org)
 //
@@ -22,11 +23,12 @@ export interface FigbloomSettings {
   signIn: boolean;
   autoSignIn: boolean;
   bar: boolean;
+  companyLinks: boolean;
   portalUrl: string;
 }
 
 export const DEFAULT_PORTAL_URL = "https://erp.figbloom.org";
-export const FIGBLOOM_OFF: FigbloomSettings = { signIn: false, autoSignIn: false, bar: false, portalUrl: DEFAULT_PORTAL_URL };
+export const FIGBLOOM_OFF: FigbloomSettings = { signIn: false, autoSignIn: false, bar: false, companyLinks: false, portalUrl: DEFAULT_PORTAL_URL };
 
 const SETTINGS_KEY = "fleet:figbloom-settings";
 const SETTINGS_TIMEOUT_MS = 3000;
@@ -46,6 +48,7 @@ function readSettings(value: Record<string, unknown>): FigbloomSettings {
     signIn: value.signIn === true,
     autoSignIn: value.autoSignIn === true,
     bar: value.bar === true,
+    companyLinks: value.companyLinks === true,
     portalUrl: safePortalUrl(value.portalUrl),
   };
 }
@@ -132,10 +135,22 @@ export const START_PATH = "/auth/figbloom/start";
 export const SPECULATIVE_REFUSAL_STATUS = 425;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-/** A path in the dashboard to come back to: "/..." only, never "//host" or "/\host". */
+const SAFE_BASE = "https://fleet.invalid";
+
+/**
+ * A path in the dashboard to come back to, or null. Browsers drop tabs, CR and LF from addresses and read "\\" as
+ * "/", so "/<TAB>/evil.example" would become "//evil.example": any control character or backslash is refused, and what
+ * is left must resolve to this site. Returns the path and query only (never a host, never a fragment).
+ */
 export function safeNext(value: string | null | undefined): string | null {
-  if (!value || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\") || value.length > 2000) return null;
-  return value;
+  if (!value || !value.startsWith("/") || value.length > 2000 || /[\x00-\x1F\x7F\\]/.test(value)) return null;
+  try {
+    const url = new URL(value, SAFE_BASE);
+    if (url.origin !== SAFE_BASE) return null;
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
 }
 
 /** Whether the link came from Figbloom: ?figbloom_company=<id> (the portal and the bar) or ?figbloom=1. */
@@ -215,6 +230,30 @@ export async function signInFromHere(push: (path: string) => void): Promise<void
     return;
   }
   push(`/login?next=${encodeURIComponent(`${url.pathname}${url.search}`)}`);
+}
+
+// The sections of the owner's area (/company) and the admins' area (/admin). The same page has the same name in both,
+// except the team page: /company/admins for the owner, /admin/team for full admins.
+const AREA_SECTIONS: Record<"company" | "admin", string[]> = {
+  company: ["dashboard", "live-map", "vehicles", "drivers", "trips", "jobs", "routes", "geofences", "alerts", "agent", "expenses", "inspections", "reports", "messages", "admins", "billing", "hr", "my-hr", "settings"],
+  admin: ["dashboard", "live-map", "vehicles", "drivers", "trips", "jobs", "routes", "geofences", "alerts", "agent", "expenses", "inspections", "reports", "messages", "team", "billing", "hr", "my-hr", "settings"],
+};
+const SAME_PAGE: Record<string, string> = { admins: "team", team: "admins" };
+
+/**
+ * The same page in another area (after switching company changed the person's role): /company/<section>/... becomes
+ * /admin/<section>/..., the team page mapped (admins and team), query kept. Null when there is no such page there (or
+ * the path isn't in an area): then the role's dashboard.
+ */
+export function samePageInArea(path: string, area: string): string | null {
+  if (area !== "company" && area !== "admin") return null;
+  const url = new URL(path, SAFE_BASE);
+  const parts = url.pathname.split("/").filter(Boolean);
+  if (parts[0] !== "company" && parts[0] !== "admin") return null;
+  const section = parts[1] ?? "dashboard";
+  const mapped = parts[0] === area ? section : (SAME_PAGE[section] ?? section);
+  if (!AREA_SECTIONS[area].includes(mapped)) return null;
+  return `/${[area, mapped, ...parts.slice(2)].join("/")}${url.search}`;
 }
 
 /** The address with figbloom_company (and figbloom) taken out: once handled, a reload doesn't do it again. */
@@ -320,7 +359,8 @@ export function startAnswer(request: Request, signInOn: boolean): Response {
     return new Response(null, { status: 303, headers });
   };
 
-  if (!signInOn) return go(quietLoginPath(next));
+  // an account switch never ends on /login: without Figbloom sign-in in this dashboard, straight back to the page
+  if (!signInOn) return go(switchTo ? (next ?? "/dashboard") : quietLoginPath(next));
   if (switchTo) {
     // a link switch needs the company asked for; within the pause, straight back to the page
     if ((switchTo === "link" && !UUID.test(company)) || hasCookie(SWITCH_PAUSE_COOKIE, cookies)) return go(next ?? "/dashboard");

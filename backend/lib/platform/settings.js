@@ -72,6 +72,13 @@ export function figbloomBarEnabled(env = process.env) {
   return isOn(env.FIGBLOOM_BAR);
 }
 
+// FIGBLOOM_COMPANY_LINKS=on (or FIGBLOOM_BAR=on, whose company switcher relies on it): ?figbloom_company=<platform
+// company id> on a signed-in dashboard page switches to that company, or starts an account switch when the person
+// isn't in it. Off: the parameter is ignored, as before.
+export function companyLinksEnabled(env = process.env) {
+  return isOn(env.FIGBLOOM_COMPANY_LINKS) || figbloomBarEnabled(env);
+}
+
 // Sign-in without a click: on whenever Figbloom sign-in is on
 // (COGNITO_SIGN_IN=on), unless FIGBLOOM_AUTO_SIGN_IN=off.
 export function autoSignInEnabled(env = process.env) {

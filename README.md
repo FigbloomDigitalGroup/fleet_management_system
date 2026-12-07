@@ -292,15 +292,23 @@ On the AWS server: `docker exec app-app-1 node scripts/platformRegisterWebhook.j
 ### The ERP portal, stage 1 (ERP `PORTAL_CONTRACT.md` 4.2, 5 and 11.3)
 
 The ERP portal (https://erp.figbloom.org) lists a person's companies from the platform, and people move between
-Figbloom products with the Figbloom bar. Everything below is **off by default**; merging changes nothing. All the
-switches are API settings (backend), so turning one on is a restart, never a new dashboard image: the dashboard reads
-them from `GET /api/auth/figbloom-settings`.
+Figbloom products with the Figbloom bar. The switches are API settings (backend), so turning one on is a restart,
+never a new dashboard image: the dashboard reads them from `GET /api/auth/figbloom-settings`.
+
+**What merging changes.** Members, events, the bar and `?figbloom_company=` switching are **off** until switched on.
+Three things are live at once:
+- **Sign-in without a click is on wherever `COGNITO_SIGN_IN=on`** (as in CRM and Accounting), so in production a link
+  that carries `?figbloom_company=` or `?figbloom=1` and finds no Fleet session goes to Figbloom sign-in with
+  `prompt=none` instead of Fleet's sign-in page. `FIGBLOOM_AUTO_SIGN_IN=off` stops it.
+- Pages send `Supports-Loading-Mode: credentialed-prerender` (other *.figbloom.org sites may prerender them).
+- The short entry pages (`/dashboard`, `/vehicles`, `/drivers`, `/trips`, `/maintenance`) exist.
 
 | Setting (backend) | Values | Default | What it does |
 |---|---|---|---|
 | `PLATFORM_MEMBERS` | `on` / off | off | Reports who is in each company: `PUT /products/fleet/tenants/{companyId}/members { sub, status, is_admin }`, through the outbox (`lib/platform/members.js`) |
 | `PLATFORM_EVENTS` | `on` / off | off | Applies `platform.module.enabled` for `fleet` at `POST /api/platform/events` (`lib/platform/moduleEnabled.js`). Off: such an event is answered 503 and kept by the platform |
-| `FIGBLOOM_BAR` | `on` / off | off | The Figbloom bar across the company and admin areas, and every sign-out ends with the portal's sign-out |
+| `FIGBLOOM_BAR` | `on` / off | off | The Figbloom bar across the company and admin areas, and every sign-out ends with the portal's sign-out (also turns on company links) |
+| `FIGBLOOM_COMPANY_LINKS` | `on` / off | off (on with `FIGBLOOM_BAR`) | `?figbloom_company=` on a signed-in page opens that company, or switches to the portal's account |
 | `FIGBLOOM_PORTAL_URL` | https address | `https://erp.figbloom.org` | The portal (staging: `https://erp-staging.figbloom.org`) |
 | `FIGBLOOM_AUTO_SIGN_IN` | `off` stops it | **on whenever `COGNITO_SIGN_IN=on`** | Sign-in without a click for links from Figbloom |
 
@@ -311,14 +319,18 @@ without a click needs Figbloom sign-in (`COGNITO_SIGN_IN=on`, and a dashboard bu
   Figbloom staff), changes role or access, is switched off or on (also by an HR exit), or links their Figbloom account
   (every company they are in). "Active": an active membership, an active account, and not a driver (drivers use the
   app). Admin: the owner, or an admin with full access. Only people with a Figbloom account are reported. A company
-  still being registered makes the report wait a minute; the first time a company is linked, its people are queued.
+  still being registered makes the report wait (1, 2, 4 ... minutes, at most 30; 30 at once when the company's own
+  registration has failed); waits aren't counted as attempts. The first time a company is linked, its people are
+  queued.
 - **Set-up from the platform.** Finds the company linked to the platform company (or the Fleet company the event
   names), or creates an active one from the profile's name. The admins join (the company's owners first: the first
   becomes the owner when there is none, the others full admins), each found by email through the platform, and gets
-  "You've been added to ... in Figbloom Fleet" once. Someone already in the company keeps their role; an existing
+  "You've been added to ... in Figbloom Fleet" once. It links back to the platform before anyone is added; if the
+  platform refuses that for good, what this delivery made here is taken back. Someone already in the company keeps their role; an existing
   company's name never changes. Fleet keeps no other company details the profile has. It links back, reports the
   people, and records the delivery only when all of that is saved. A company set up this way is never registered by
-  Fleet's own outbox.
+  Fleet's own outbox. A partial unique index keeps one Fleet company per platform company; the API warns at start if
+  it is missing.
 - **The bar.** `<figbloom-bar product="fleet">` with the person's Figbloom sub, the platform's id for the company and a
   fixed page name; the menu and pages sit under its 48 pixels. Not in Figbloom staff's area or a support view. Pages
   send `Supports-Loading-Mode: credentialed-prerender`. Sign-out ends at the portal's sign-out and comes back to
@@ -327,8 +339,10 @@ without a click needs Figbloom sign-in (`COGNITO_SIGN_IN=on`, and a dashboard bu
   Figbloom sign-in with `prompt=none` (`/auth/figbloom/start`) and comes back to the page. A 5-minute
   `figbloom_auto_tried` cookie stops loops. `login_required`, `interaction_required` and `consent_required` land quietly
   on `/login`. Look-ahead requests (`Sec-Purpose: prefetch`/`prerender`) to the start route get **425, never a 2xx**,
-  and nothing starts while a page is only prerendered.
-- **`?figbloom_company=`** on any signed-in page switches to that company when the person is in it.
+  and nothing starts while a page is only prerendered. Return paths are paths on this site only: any control character
+  or backslash is refused, then the path must resolve to this origin.
+- **`?figbloom_company=`** on any signed-in page (with `FIGBLOOM_COMPANY_LINKS` or `FIGBLOOM_BAR` on) switches to that
+  company when the person is in it, on the same page in the new role's area (else its dashboard).
 - **Switching to the portal's account.** On the bar's `figbloom-bar-account-mismatch`, or a `?figbloom_company=` link to
   a company the person isn't in, Fleet signs in again by itself as the account Figbloom is signed in as. The session is
   replaced only by an existing Fleet account that can get in (for a link, in that company); otherwise it is kept and the

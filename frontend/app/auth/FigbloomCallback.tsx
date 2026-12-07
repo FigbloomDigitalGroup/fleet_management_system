@@ -7,7 +7,7 @@ import { useAuth } from "../context/AuthContext";
 import { ApiError } from "../lib/api";
 import { FigbloomPool, readFigbloomReturn, startFigbloomSignIn } from "../lib/figbloomSignIn";
 import { landAfterSignIn } from "../lib/signInLanding";
-import { isQuietError, loggableError, quietLoginPath } from "../lib/figbloomPortal";
+import { isQuietError, loggableError, quietLoginPath, safeNext } from "../lib/figbloomPortal";
 import { notify } from "../lib/notify";
 import CenteredCard from "../components/CenteredCard";
 import AccountStatus, { AccountStatusInfo, isAccountStatusCode } from "../components/AccountStatus";
@@ -43,19 +43,19 @@ export default function FigbloomCallback({ pool }: { pool: FigbloomPool }) {
       // never an error page or /login from a switch: the session is kept unless a new account that can get in came back
       if ("error" in back) {
         if (back.cognitoError && !isQuietError(back.cognitoError)) console.warn(`[figbloom sign-in] an account switch came back with error=${loggableError(back.cognitoError)}`);
-        router.replace(back.next ?? "/dashboard");
+        router.replace(safeNext(back.next) ?? "/dashboard");
         return;
       }
       completeFigbloomSwitch(back)
         .then((result) => {
           if (result.outcome === "kept") {
-            router.replace(back.next ?? "/dashboard");
+            router.replace(safeNext(back.next) ?? "/dashboard");
             return;
           }
           notify({ kind: "info", title: "Switched to your Figbloom account", message: `Fleet is now signed in as ${result.user.email}, the account Figbloom is signed in as.` });
           router.replace(landAfterSignIn(result.user, result.land));
         })
-        .catch(() => router.replace(back.next ?? "/dashboard"));
+        .catch(() => router.replace(safeNext(back.next) ?? "/dashboard"));
       return;
     }
     if ("error" in back && attempt.auto && back.cognitoError) {

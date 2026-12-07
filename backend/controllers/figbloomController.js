@@ -29,6 +29,7 @@ export async function getFigbloomBar(req, res) {
 }
 
 export async function openFigbloomCompany(req, res) {
+  if (!figbloomSettings().companyLinks) return res.status(404).json({ error: "Not found", code: "company_links_off" });
   const tenantId = String(req.body?.company ?? "").trim();
   if (!UUID.test(tenantId)) return res.status(400).json({ error: "company must be a Figbloom company id" });
   try {

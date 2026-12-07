@@ -7,7 +7,7 @@ import { apiRequest } from "../lib/api";
 import { notify } from "../lib/notify";
 import { redirectPathForRole, roleLabel } from "../lib/roleRedirect";
 import { LoginResponse } from "../types/auth";
-import { UUID, loadFigbloomSettings, switchPaused, switchStartPath, whenShown, withoutFigbloomParams } from "../lib/figbloomPortal";
+import { UUID, loadFigbloomSettings, samePageInArea, switchPaused, switchStartPath, whenShown, withoutFigbloomParams } from "../lib/figbloomPortal";
 
 // ?figbloom_company=<platform company id> on any signed-in page (ERP PORTAL_CONTRACT.md 5.2): the Figbloom bar and
 // the portal add it to every link. Fleet switches to that company when the person is in it, and stays on the same
@@ -17,7 +17,8 @@ import { UUID, loadFigbloomSettings, switchPaused, switchStartPath, whenShown, w
 //   the company, else kept;
 // - otherwise Fleet says so and stays where it is.
 // The parameter is then taken out of the address, so a reload does nothing again. Nothing happens while the browser
-// only prerenders the page.
+// only prerenders the page, and nothing at all unless the API's FIGBLOOM_COMPANY_LINKS (or FIGBLOOM_BAR) is on: with
+// it off the parameter is left alone, as before.
 export default function FigbloomCompanyLink() {
   const { user, adoptSession } = useAuth();
   const router = useRouter();
@@ -29,12 +30,14 @@ export default function FigbloomCompanyLink() {
     if (!user || user.support || !company || handled.current === url.href) return;
     handled.current = url.href;
     const clean = withoutFigbloomParams(url);
-    if (!UUID.test(company)) {
-      router.replace(clean);
-      return;
-    }
     whenShown(() => {
       void (async () => {
+        const settings = await loadFigbloomSettings();
+        if (!settings.companyLinks) return;
+        if (!UUID.test(company)) {
+          router.replace(clean);
+          return;
+        }
         const result = await apiRequest<{ outcome: string } & Partial<LoginResponse>>("/api/auth/figbloom-company", {
           method: "POST",
           body: JSON.stringify({ company, refreshToken: localStorage.getItem("refreshToken") }),
@@ -48,14 +51,12 @@ export default function FigbloomCompanyLink() {
             title: `Now in ${result.user.companyName ?? "that fleet"}`,
             message: `You're working as ${roleLabel(result.user.role, result.user.adminAccess)}.`,
           });
-          // the same page in the new role's area (an owner's /company, an admin's /admin)
+          // the same page in the new role's area (an owner's /company, an admin's /admin), else the role's dashboard
           const area = redirectPathForRole(result.user.role).split("/")[1];
-          const page = clean.replace(/^\/(company|admin)(?=\/|\?|$)/, `/${area}`);
-          router.replace(area === "company" || area === "admin" ? page : redirectPathForRole(result.user.role));
+          router.replace(samePageInArea(clean, area) ?? redirectPathForRole(result.user.role));
           return;
         }
         if (result.outcome === "no_access") {
-          const settings = await loadFigbloomSettings();
           if (settings.autoSignIn && !switchPaused(document.cookie)) {
             window.location.assign(switchStartPath(`${url.pathname}${url.search}`, "link", company));
             return;

@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey } from "../lib/platform/members.js";
+import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey, waitSeconds } from "../lib/platform/members.js";
+import { checkTenantLinkIndex } from "../lib/platform/store.js";
 import { processQueue } from "../lib/platform/outbox.js";
 import { PlatformError } from "../lib/platform/client.js";
 import { parseModuleEnabled, setUpFromPlatform, adminsInOrder, EventRejectedError, orRejected } from "../lib/platform/moduleEnabled.js";
 import { makeEventWebhookHandler } from "../lib/platform/eventWebhook.js";
 import { signFigbloomWebhook } from "../lib/platform/signature.js";
-import { autoSignInEnabled, figbloomBarEnabled, platformMembersEnabled, platformEventsEnabled, portalUrl } from "../lib/platform/settings.js";
-import { checkBarSwitch, switchTarget, resolveCompanyLink, readSwitchRequest, safeNext, switchStartPath } from "../lib/figbloomPortal.js";
+import { autoSignInEnabled, companyLinksEnabled, figbloomBarEnabled, platformMembersEnabled, platformEventsEnabled, portalUrl } from "../lib/platform/settings.js";
+import { checkBarSwitch, switchTarget, resolveCompanyLink, readSwitchRequest, safeNext, switchStartPath, figbloomSettings } from "../lib/figbloomPortal.js";
 
 // ERP portal, stage 1: member reports, platform.module.enabled, and the dashboard's portal routes.
 
@@ -23,6 +24,10 @@ test("everything is off by default; auto sign-in follows COGNITO_SIGN_IN unless 
   assert.equal(platformMembersEnabled({}), false);
   assert.equal(platformEventsEnabled({}), false);
   assert.equal(figbloomBarEnabled({}), false);
+  assert.equal(companyLinksEnabled({}), false);
+  assert.equal(companyLinksEnabled({ FIGBLOOM_COMPANY_LINKS: "on" }), true);
+  assert.equal(companyLinksEnabled({ FIGBLOOM_BAR: "on" }), true);
+  assert.deepEqual(figbloomSettings({}), { signIn: false, autoSignIn: false, bar: false, companyLinks: false, portalUrl: "https://erp.figbloom.org" });
   assert.equal(autoSignInEnabled({}), false);
   assert.equal(autoSignInEnabled({ COGNITO_SIGN_IN: "on" }), true);
   assert.equal(autoSignInEnabled({ COGNITO_SIGN_IN: "on", FIGBLOOM_AUTO_SIGN_IN: "off" }), false);
@@ -76,6 +81,15 @@ test("sendMemberRow: sends the state at send time, waits for a company being reg
   assert.equal((await sendMemberRow(row, memberDeps({ person: { ...person, identitySub: null } }))).skipped, "not_on_figbloom");
 });
 
+test("waiting for a company's link backs off (1, 2, 4 ... minutes, at most 30), and waits the longest once its registration failed", async () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 9].map((w) => waitSeconds(w)), [60, 120, 240, 480, 960, 1800, 1800]);
+  assert.equal(waitSeconds(0, true), 1800);
+  const person = { identitySub: SUB_A, userStatus: "active", membership: { role: "ADMIN", status: "active" } };
+  const row = (waits) => ({ localId: "u1:c1", companyId: "c1", waits });
+  await assert.rejects(sendMemberRow(row(3), memberDeps({ person, link: { linked: false, pending: true } })), (e) => e.retryInSeconds === 480);
+  await assert.rejects(sendMemberRow(row(0), memberDeps({ person, link: { linked: false, pending: true, failing: true } })), (e) => e.retryInSeconds === 1800);
+});
+
 test("enqueueMemberSync does nothing while PLATFORM_MEMBERS is off, and queues one row per membership when on", async () => {
   const calls = [];
   const db = { $executeRaw: async (strings, ...values) => calls.push(values) };
@@ -106,6 +120,12 @@ function memoryQueue(rows) {
       const r = state.find((x) => x.id === id);
       r.retryIn = retryInSeconds;
       r.lastError = error;
+    },
+    async wait(id, reason, retryInSeconds) {
+      const r = state.find((x) => x.id === id);
+      r.retryIn = retryInSeconds;
+      r.attempts--;
+      r.waits = (r.waits ?? 0) + 1;
     },
   };
 }
@@ -146,6 +166,8 @@ test("the outbox: member rows, a wait that isn't a failure, a version bumped dur
   });
   assert.equal(queue.state[0].doneAt, null); // sent again with the newer state
   assert.equal(queue.state[1].retryIn, 60);
+  assert.equal(queue.state[1].attempts, 0, "a wait is not an attempt");
+  assert.equal(queue.state[1].waits, 1);
   assert.equal(report.failed.length, 0);
   assert.equal(report.waiting, 1);
   assert.ok(queue.state[2].doneAt);
@@ -229,6 +251,13 @@ function setUpDb({ companies = [], users = [], memberships = [], links = [] } = 
         if (data.kind === "tenant" && s.links.some((l) => l.kind === "tenant" && l.platformId === data.platformId)) throw unique("platformId");
         s.links.push({ ...data });
       },
+      deleteMany: async ({ where }) => {
+        const kinds = typeof where.kind === "string" ? [where.kind] : where.kind.in;
+        s.links = s.links.filter((l) => !(l.localId === where.localId && kinds.includes(l.kind)));
+      },
+      updateMany: async ({ where, data }) => {
+        for (const l of s.links) if (l.localId === where.localId && l.kind === where.kind) Object.assign(l, data);
+      },
       upsert: async ({ where, create, update }) => {
         const found = s.links.find((l) => l.kind === where.kind_localId.kind && l.localId === where.kind_localId.localId);
         if (found) Object.assign(found, update);
@@ -237,6 +266,9 @@ function setUpDb({ companies = [], users = [], memberships = [], links = [] } = 
     },
     company: {
       findUnique: async ({ where, select }) => pick(s.companies.find((c) => c.id === where.id), select),
+      delete: async ({ where }) => {
+        s.companies = s.companies.filter((c) => c.id !== where.id);
+      },
       create: async ({ data }) => {
         const c = { id: id("co"), ...data };
         s.companies.push(c);
@@ -302,7 +334,7 @@ function setUpDeps(db, extra = {}) {
       log: quiet,
       client: {
         async linkTenant(tenantId, body) {
-          calls.links.push([tenantId, body]);
+          calls.links.push([tenantId, body, calls.emails.length]);
           if (extra.linkFails) throw extra.linkFails;
         },
       },
@@ -334,7 +366,7 @@ test("set-up makes an active company from the profile, the owner first as owner,
   assert.equal(roleOf("second@acme.test"), "ADMIN");
   assert.equal(db.s.users.find((u) => u.email === "owner@acme.test").identitySub, SUB_A);
   assert.equal(calls.emails.length, 2);
-  assert.deepEqual(calls.links, [[T1, { local_tenant_id: company.id, local_slug: "acme" }]]);
+  assert.deepEqual(calls.links, [[T1, { local_tenant_id: company.id, local_slug: "acme" }, 0]], "linked back before anyone was emailed");
   assert.ok(db.s.deliveries.some((d) => d.deliveryId === "d1"));
 
   // the same company again (a repeat with another delivery id): nothing new, nobody emailed again
@@ -376,6 +408,18 @@ test("set-up refusals: another platform company's Fleet company, no admins for a
     (e) => e instanceof EventRejectedError
   );
   assert.equal(refused.s.deliveries.length, 0, "not recorded: nothing was applied for good");
+  assert.equal(refused.s.companies.length, 0, "the company made by this delivery is taken back");
+  assert.equal(refused.s.links.length, 0, "and its links");
+  assert.equal(refused.s.memberships.length, 0, "nobody was added");
+
+  // a company Fleet had, linked here just now: only that link is taken back
+  const had = setUpDb({ companies: [{ id: "c1", name: "X", slug: "x" }] });
+  await assert.rejects(
+    setUpFromPlatform("d", parseModuleEnabled(event({}, { tenant_local_id: "c1" })), setUpDeps(had, { linkFails: new PlatformError("x", 403, "forbidden") }).deps),
+    EventRejectedError
+  );
+  assert.equal(had.s.companies.length, 1);
+  assert.equal(had.s.links.length, 0);
 
   const away = setUpDb();
   await assert.rejects(setUpFromPlatform("d", parseModuleEnabled(event()), setUpDeps(away, { accountFails: new PlatformError("down", 503, "x") }).deps), PlatformError);
@@ -513,4 +557,41 @@ test("?figbloom_company=: current, switch to a company the person is in, no acce
   assert.equal((await resolveCompanyLink(db, { identity: { id: "ua", companyId: "c1" }, tenantId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" })).outcome, "unknown");
   assert.equal(safeNext("/\\evil"), null);
   assert.equal(switchStartPath("/x", "any"), "/auth/figbloom/start?auto=1&switch=any&next=%2Fx");
+});
+
+test("return paths: control characters and backslashes anywhere are refused, and only this site's path and query come back", () => {
+  for (const bad of ["/\t/evil.com", "/\n/evil.com", "/\r/evil.com", "/\u0000/x", "/\u007f/x", "//evil.com", "/\\evil.com", "/a\\b", "https://evil.com", "evil", ""]) {
+    assert.equal(safeNext(bad), null, JSON.stringify(bad));
+  }
+  // %09 as the query string decodes it (a real tab) is refused; kept encoded it is only a path
+  assert.equal(safeNext(new URLSearchParams("next=%2F%09%2Fevil.com").get("next")), null);
+  assert.equal(safeNext(new URLSearchParams("next=%2F%0A%2Fevil.com").get("next")), null);
+  assert.equal(safeNext("/%09/evil.com"), "/%09/evil.com");
+  assert.equal(safeNext("/company/vehicles?x=1#frag"), "/company/vehicles?x=1");
+  assert.equal(safeNext("/a/../../b"), "/b");
+  const s = switchStartPath("/\t/evil.com", "any");
+  assert.equal(s, "/auth/figbloom/start?auto=1&switch=any&next=%2F");
+});
+
+test("the API warns at start when the tenant-link index is missing, and never throws", async () => {
+  const warnings = [];
+  const log = { warn: (m) => warnings.push(m) };
+  assert.equal(await checkTenantLinkIndex({ $queryRaw: async () => [{ found: 1 }] }, log), true);
+  assert.equal(await checkTenantLinkIndex({ $queryRaw: async () => [] }, log), false);
+  assert.match(warnings[0], /PlatformLink_tenant_platformId_key is missing/);
+  assert.equal(await checkTenantLinkIndex({ $queryRaw: async () => { throw new Error("no"); } }, log), false);
+});
+
+test("?figbloom_company= is off unless FIGBLOOM_COMPANY_LINKS (or FIGBLOOM_BAR) is on", async () => {
+  const { openFigbloomCompany } = await import("../controllers/figbloomController.js");
+  const before = { ...process.env };
+  try {
+    delete process.env.FIGBLOOM_COMPANY_LINKS;
+    delete process.env.FIGBLOOM_BAR;
+    const res = response();
+    await openFigbloomCompany({ body: { company: T1 }, identity: { id: "ua" } }, res);
+    assert.equal(res.statusCode, 404);
+  } finally {
+    process.env = before;
+  }
 });

@@ -17,7 +17,10 @@
 //    A Fleet company is never linked to two platform companies, nor a
 //    platform company to two Fleet companies (a partial unique index, and a
 //    lock per platform company while one is made).
-// 2. Admins: each admin's Figbloom account is found by email (POST /users,
+// 2. Link back: PUT /tenants/{id}/links/fleet { local_tenant_id, local_slug }, before anyone is added or emailed.
+//    If the platform refuses it for good, what this delivery wrote here (a new company and its links, or a new link on
+//    a company Fleet had) is taken back, so nothing is left linked here that the platform doesn't link back.
+// 3. Admins: each admin's Figbloom account is found by email (POST /users,
 //    which makes one only if there is none), and their Fleet user by that
 //    sub, else by email (then linked), else a new user. The first one (the
 //    company's owners first) becomes the company's owner when it has none;
@@ -25,10 +28,9 @@
 //    company keeps what they have. Each new member is owed one "You've been
 //    added" email, queued in the same transaction (sent at once, or by the
 //    outbox's retry).
-// 3. Details: Fleet keeps no company details the profile has (address,
+// 4. Details: Fleet keeps no company details the profile has (address,
 //    phone, tax number...), so nothing is filled; the name of an existing
 //    company never changes.
-// 4. Link back: PUT /tenants/{id}/links/fleet { local_tenant_id, local_slug }.
 // 5. Report the people (lib/platform/members.js, with PLATFORM_MEMBERS=on).
 // 6. The delivery is recorded only when all of that is saved. A refusal that
 //    sending again can't fix (a 4xx from the platform other than 401, 408,
@@ -146,13 +148,17 @@ async function existingCompany(db, e) {
   return company.id;
 }
 
-/** Keeps the platform company's id on a company Fleet already had; never a link that doesn't match. */
+/**
+ * Keeps the platform company's id on a company Fleet already had; never a link that doesn't match.
+ * -> how to take it back if the platform then refuses: null (nothing was written), "delete" or "clear".
+ */
 async function linkTenantHere(db, companyId, tenantId) {
   const mismatch = () => new EventRejectedError("This Figbloom company is already linked to another Fleet company.", 409);
   const holder = await companyForTenant(db, tenantId);
   if (holder && holder !== companyId) throw mismatch();
-  if (holder === companyId) return;
-  const current = await tenantOfCompany(db, companyId);
+  if (holder === companyId) return null;
+  const row = await db.platformLink.findUnique({ where: { kind_localId: { kind: "tenant", localId: companyId } } });
+  const current = row?.platformId ?? null;
   if (current && current !== tenantId) throw mismatch();
   try {
     await db.platformLink.upsert({
@@ -164,6 +170,22 @@ async function linkTenantHere(db, companyId, tenantId) {
     if (!isUniqueViolation(err)) throw err;
     // another delivery got there first: fine only if what is there now is this very link
     if ((await companyForTenant(db, tenantId)) !== companyId) throw mismatch();
+    return null;
+  }
+  return row ? "clear" : "delete";
+}
+
+// Takes back what this delivery wrote here when the platform refused the link back for good.
+async function undoLocalLink(db, companyId, { created, undo }) {
+  if (created) {
+    await db.$transaction(async (tx) => {
+      await tx.platformLink.deleteMany({ where: { localId: companyId, kind: { in: ["tenant", PLATFORM_SETUP_KIND] } } });
+      await tx.company.delete({ where: { id: companyId } });
+    });
+  } else if (undo === "delete") {
+    await db.platformLink.deleteMany({ where: { localId: companyId, kind: "tenant" } });
+  } else if (undo === "clear") {
+    await db.platformLink.updateMany({ where: { localId: companyId, kind: "tenant" }, data: { platformId: null } });
   }
 }
 
@@ -318,6 +340,7 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
     throw new EventRejectedError("Every admin's email belongs to another Figbloom account in Fleet.", 409);
   }
 
+  let undo = null;
   if (!companyId) {
     const settings = await getSettings();
     const plan = settings.defaultPlan ?? "trial";
@@ -338,7 +361,19 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
     companyId = made.id;
     created = made.created;
   } else {
-    await linkTenantHere(db, companyId, e.tenantId);
+    undo = await linkTenantHere(db, companyId, e.tenantId);
+  }
+
+  // tell the platform which Fleet company this is (an upsert there), before anyone is added or emailed; a lasting
+  // refusal takes back what this delivery wrote here
+  const company = await db.company.findUnique({ where: { id: companyId }, select: { slug: true } });
+  try {
+    await orRejected(() =>
+      client.linkTenant(e.tenantId, { local_tenant_id: companyId, ...(PLATFORM_SLUG.test(company?.slug ?? "") ? { local_slug: company.slug } : {}) })
+    );
+  } catch (err) {
+    if (err instanceof EventRejectedError) await undoLocalLink(db, companyId, { created, undo });
+    throw err;
   }
 
   // the admins; someone already in the company keeps what they have
@@ -378,12 +413,6 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
   }
 
   await sendOwedAddedEmails(db, companyId, { notify: deps.notify, log });
-
-  // tell the platform which Fleet company this is (an upsert there)
-  const company = await db.company.findUnique({ where: { id: companyId }, select: { slug: true } });
-  await orRejected(() =>
-    client.linkTenant(e.tenantId, { local_tenant_id: companyId, ...(PLATFORM_SLUG.test(company?.slug ?? "") ? { local_slug: company.slug } : {}) })
-  );
 
   // who is in it, for the ERP portal (with PLATFORM_MEMBERS=on); the outbox sends them
   await enqueueCompanyMembers(db, companyId, { env });

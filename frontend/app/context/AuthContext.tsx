@@ -17,6 +17,7 @@ import {
   clearFlag,
   loadFigbloomSettings,
   portalSignOutUrl,
+  safeNext,
   setFlag,
   SWITCH_PAUSE_COOKIE,
 } from "../lib/figbloomPortal";
@@ -92,7 +93,8 @@ const AuthContext = createContext<AuthContextType | null>(null);
 // Only this site's own pages are allowed as a place to return to after
 // signing in (no "//evil.example" or full URLs), and never the sign-in pages.
 export function isSafeReturnPath(path: string | null | undefined): path is string {
-  if (!path || !path.startsWith("/") || path.startsWith("//") || path.startsWith("/\\")) return false;
+  // the same rule as the portal's return paths (no control characters or backslashes, this site only)
+  if (!path || safeNext(path) === null) return false;
   return !/^\/(login|register|forgot-password|reset-password|auth)(\/|\?|$)/.test(path);
 }
 

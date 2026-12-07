@@ -13,7 +13,7 @@
 //
 // Kept free of Express and Prisma's import so it can be tested with fakes:
 // controllers/figbloomController.js passes the database in.
-import { autoSignInEnabled, figbloomBarEnabled, portalUrl } from "./platform/settings.js";
+import { autoSignInEnabled, companyLinksEnabled, figbloomBarEnabled, portalUrl } from "./platform/settings.js";
 import { cognitoSignInEnabled } from "./cognito.js";
 import { companyRefusal, usableOn } from "./memberships.js";
 
@@ -25,14 +25,25 @@ export function figbloomSettings(env = process.env) {
     signIn: cognitoSignInEnabled(env),
     autoSignIn: autoSignInEnabled(env),
     bar: figbloomBarEnabled(env),
+    companyLinks: companyLinksEnabled(env),
     portalUrl: portalUrl(env),
   };
 }
 
-// A path in the dashboard to come back to: "/..." only, never "//host" or "/\host", and never longer than 2000.
+const SAFE_BASE = "https://fleet.invalid";
+
+// A path in the dashboard to come back to, or null. Browsers drop tabs, CR and LF from addresses and read "\\" as "/",
+// so "/<TAB>/evil.example" would become "//evil.example": any control character or backslash is refused, and what is
+// left must resolve to this site. Returns the path and query only (never a host, never a fragment).
 export function safeNext(value) {
-  if (typeof value !== "string" || !value.startsWith("/") || value.startsWith("//") || value.startsWith("/\\") || value.length > 2000) return null;
-  return value;
+  if (typeof value !== "string" || !value.startsWith("/") || value.length > 2000 || /[\x00-\x1F\x7F\\]/.test(value)) return null;
+  try {
+    const url = new URL(value, SAFE_BASE);
+    if (url.origin !== SAFE_BASE) return null;
+    return `${url.pathname}${url.search}`;
+  } catch {
+    return null;
+  }
 }
 
 // The dashboard's route that starts Figbloom sign-in by itself (frontend app/auth/figbloom/start/route.ts).

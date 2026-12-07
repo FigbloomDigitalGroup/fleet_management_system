@@ -46,14 +46,14 @@ export function prismaQueue(db) {
           SELECT "id" FROM "PlatformSyncQueue"
            WHERE "doneAt" IS NULL AND "nextAttemptAt" <= ${now}
              AND ("lockedUntil" IS NULL OR "lockedUntil" < ${now})
-           ORDER BY "id"
+           ORDER BY "nextAttemptAt", "id"
            LIMIT ${Math.max(0, Math.trunc(limit))}
            FOR UPDATE SKIP LOCKED
         )
         UPDATE "PlatformSyncQueue" q
            SET "lockedUntil" = ${new Date(now.getTime() + LEASE_MS)}, "attempts" = q."attempts" + 1
           FROM due WHERE q."id" = due."id"
-        RETURNING q."id", q."kind", q."localId", q."companyId", q."version", q."attempts"`;
+        RETURNING q."id", q."kind", q."localId", q."companyId", q."version", q."attempts", q."waits"`;
       return rows.sort((a, b) => a.id - b.id);
     },
 
@@ -68,6 +68,20 @@ export function prismaQueue(db) {
       return false;
     },
 
+    // Waiting for something else (RetryLater): due again after retryInSeconds, the claim's attempt given back.
+    async wait(id, reason, retryInSeconds) {
+      await db.platformSyncQueue.updateMany({
+        where: { id, doneAt: null },
+        data: {
+          lockedUntil: null,
+          lastError: String(reason).slice(0, 500),
+          nextAttemptAt: new Date(Date.now() + retryInSeconds * 1000),
+          attempts: { decrement: 1 },
+          waits: { increment: 1 },
+        },
+      });
+    },
+
     async failed(id, error, retryInSeconds) {
       await db.platformSyncQueue.updateMany({
         where: { id, doneAt: null },
@@ -79,6 +93,23 @@ export function prismaQueue(db) {
       });
     },
   };
+}
+
+export const TENANT_LINK_INDEX = "PlatformLink_tenant_platformId_key";
+
+// At start (Index.js): warns when the partial unique index on tenant links is missing (the migration skips it when
+// old duplicates exist). Set-up from the platform still holds one company per platform company through its lock, but
+// the index is the guarantee. Never throws. -> true when the index is there.
+export async function checkTenantLinkIndex(db, log = console) {
+  try {
+    const rows = await db.$queryRaw`SELECT 1 AS found FROM pg_indexes WHERE indexname = ${TENANT_LINK_INDEX}`;
+    if (rows.length) return true;
+    log.warn(`[platform] the index ${TENANT_LINK_INDEX} is missing: one platform company could be linked to two Fleet companies. Remove the duplicate tenant links in "PlatformLink", then make the index (migration 20261207100000_portal_stage1).`);
+    return false;
+  } catch (err) {
+    log.warn(`[platform] could not check the index ${TENANT_LINK_INDEX}:`, err?.message || err);
+    return false;
+  }
 }
 
 export async function recordPlatformLink(db, kind, localId, platformId) {
