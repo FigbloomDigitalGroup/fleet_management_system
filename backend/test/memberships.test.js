@@ -487,3 +487,52 @@ test("anyone signed in starts a new fleet from the switcher: owner membership, o
   assert.equal(fresh.status, 201);
   assert.equal(fresh.body.company.name, "Gone's Fleet");
 });
+
+test("in-product role, access, status and invitation updates clear companyAdmin markers", async () => {
+  const owner = await tokenOf("mike@a.test");
+  const markCompanyAdmin = (userId, companyId = "co-a", prevRole = "OPERATOR", prevAccess = null) =>
+    Object.assign(membership(userId, companyId), {
+      companyAdmin: true,
+      roleBeforeCompanyAdmin: prevRole,
+      accessBeforeCompanyAdmin: prevAccess,
+    });
+
+  // updateAdminAccess
+  markCompanyAdmin("admin-a", "co-a", "ADMIN", "viewer");
+  assert.equal((await call("PATCH", "/api/users/admins/admin-a/access", { token: owner, body: { adminAccess: "dispatcher" } })).status, 200);
+  let m = membership("admin-a", "co-a");
+  assert.deepEqual([m.adminAccess, m.companyAdmin, m.roleBeforeCompanyAdmin, m.accessBeforeCompanyAdmin], ["dispatcher", false, null, null]);
+
+  // updateTeamMember
+  markCompanyAdmin("admin-a", "co-a", "OPERATOR", null);
+  assert.equal((await call("PATCH", "/api/users/team/admin-a", { token: owner, body: { role: "SUPERVISOR" } })).status, 200);
+  m = membership("admin-a", "co-a");
+  assert.deepEqual([m.role, m.companyAdmin, m.roleBeforeCompanyAdmin, m.accessBeforeCompanyAdmin], ["SUPERVISOR", false, null, null]);
+
+  // setPersonStatus (disable)
+  markCompanyAdmin("admin-a", "co-a", null, null);
+  assert.equal((await call("PATCH", "/api/users/admin-a/status", { token: owner, body: { status: "inactive" } })).status, 200);
+  m = membership("admin-a", "co-a");
+  assert.deepEqual([m.status, m.companyAdmin, m.roleBeforeCompanyAdmin, m.accessBeforeCompanyAdmin], ["disabled", false, null, null]);
+
+  // acceptInvitation updating an existing non-owner membership
+  const invRes = await invite({ email: "bea@b.test", role: "ACCOUNTANT" });
+  assert.equal(invRes.status, 201);
+  const invToken = mail.at(-1).token;
+  db.memberships.push({
+    id: "m-bea-ca",
+    userId: "owner-b",
+    companyId: "co-a",
+    role: "ADMIN",
+    adminAccess: "full",
+    status: "disabled",
+    companyAdmin: true,
+    roleBeforeCompanyAdmin: null,
+    accessBeforeCompanyAdmin: null,
+    createdAt: new Date(),
+  });
+  const acc = await call("POST", `/api/invitations/token/${invToken}/accept`, { body: { password: PASSWORD } });
+  assert.equal(acc.status, 200);
+  m = membership("owner-b", "co-a");
+  assert.deepEqual([m.role, m.status, m.companyAdmin, m.roleBeforeCompanyAdmin, m.accessBeforeCompanyAdmin], ["ACCOUNTANT", "active", false, null, null]);
+});

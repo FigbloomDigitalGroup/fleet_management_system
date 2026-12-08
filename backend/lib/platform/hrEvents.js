@@ -65,10 +65,10 @@ async function personOf(tx, companyId, personId) {
   // the person as a member of that company: its role and status
   const membership = await tx.membership.findUnique({
     where: { userId_companyId: { userId: person.id, companyId: String(companyId) } },
-    select: { id: true, userId: true, companyId: true, role: true, status: true },
+    select: { id: true, userId: true, companyId: true, role: true, status: true, companyAdmin: true },
   });
   if (!membership) return { refused: "tenant_mismatch" };
-  return { user: { id: person.id, companyId: membership.companyId, role: membership.role, status: membership.status, membershipId: membership.id } };
+  return { user: { id: person.id, companyId: membership.companyId, role: membership.role, status: membership.status, membershipId: membership.id, companyAdmin: membership.companyAdmin } };
 }
 
 /** input: { deliveryId, eventId?, companyId, personId, employeeNumber?, leftOn? } */
@@ -79,8 +79,19 @@ export async function applyEmployeeLeft(db, input) {
     if (user.role === "COMPANY_OWNER") return { outcome: "owner_ignored" };
     // HR knows they left: nothing to tell it back (a queued change for them is skipped)
     await tx.platformLink.deleteMany({ where: { kind: "staff", localId: `${user.id}:${user.companyId}` } });
-    if (user.status !== "active") return { outcome: "already_inactive" };
-    await tx.membership.update({ where: { id: user.membershipId }, data: { status: "disabled" } });
+    if (user.status !== "active") {
+      if (user.companyAdmin) {
+        await tx.membership.update({
+          where: { id: user.membershipId },
+          data: { companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null },
+        });
+      }
+      return { outcome: "already_inactive" };
+    }
+    await tx.membership.update({
+      where: { id: user.membershipId },
+      data: { status: "disabled", companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null },
+    });
     // the ERP portal (only while PLATFORM_MEMBERS is on): part of this transaction
     await enqueueMemberSync(tx, user.id, user.companyId);
     const otherFleets = await tx.membership.count({ where: { userId: user.id, status: "active" } });

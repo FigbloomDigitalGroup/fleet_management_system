@@ -18,8 +18,10 @@
 //   every company the person is in.
 // - "active": an active membership, an active account, and a role that uses
 //   the web dashboard (drivers use the app: reported as "removed").
-// - is_admin: the owner, or an admin with full access (the people who manage
-//   the team).
+// - is_admin: the owner, or a Fleet-assigned admin with full access (the people
+//   who manage the team). Admins granted only by the Figbloom company level
+//   (Membership.companyAdmin) are reported with is_admin: false so the platform
+//   never records them as Fleet product admins.
 // - The company must be linked on the platform (its registration sent, or
 //   set up from the platform). While its registration is still queued, the
 //   report waits a minute and tries again; a company that isn't queued at all
@@ -64,14 +66,14 @@ const ADMIN_ROLES = new Set(["COMPANY_OWNER"]);
 /**
  * What to tell the platform about one person in one company, or null when
  * there is nothing to tell (no Figbloom account, or no such person).
- * person: { identitySub, userStatus, membership: { role, adminAccess, status } | null } | null
+ * person: { identitySub, userStatus, membership: { role, adminAccess, status, companyAdmin? } | null } | null
  */
 export function memberReport(person) {
   const sub = person?.identitySub;
   if (!sub) return null;
   const m = person.membership;
   const active = !!m && m.status === "active" && (person.userStatus ?? "active") === "active" && m.role !== "DRIVER";
-  const isAdmin = active && (ADMIN_ROLES.has(m.role) || (m.role === "ADMIN" && (m.adminAccess ?? "full") === "full"));
+  const isAdmin = active && (ADMIN_ROLES.has(m.role) || (m.role === "ADMIN" && !m.companyAdmin && (m.adminAccess ?? "full") === "full"));
   return { sub, status: active ? "active" : "removed", is_admin: isAdmin };
 }
 
@@ -175,7 +177,7 @@ export async function loadMemberForSync(db, userId, companyId) {
   if (!user) return null;
   const membership = await db.membership.findUnique({
     where: { userId_companyId: { userId: String(userId), companyId: String(companyId) } },
-    select: { role: true, adminAccess: true, status: true },
+    select: { role: true, adminAccess: true, status: true, companyAdmin: true },
   });
   return { identitySub: user.identitySub, userStatus: user.status, membership };
 }

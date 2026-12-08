@@ -362,6 +362,13 @@ model Membership {
   // ADMIN only: full | dispatcher | viewer
   adminAccess AdminAccess?
   status      MembershipStatus @default(active)
+  // Admin rights given because the person is an Owner or Admin of the Figbloom company (platform.member.changed
+  // is_admin), and what they had before (null role: they joined Fleet that way). is_admin:false undoes only these.
+  companyAdmin             Boolean      @default(false)
+  roleBeforeCompanyAdmin   Role?
+  accessBeforeCompanyAdmin AdminAccess?
+  // occurred_at of the last platform.member.changed applied (older ones arriving late are skipped)
+  companyAdminAt           DateTime?
   invitedById String?
   // When this fleet was last opened (sign-in picks the most recent one).
   lastUsedAt  DateTime?

@@ -401,11 +401,11 @@ export async function acceptInvitation(req, res) {
         const key = { userId_companyId: { userId: user.id, companyId: inv.companyId } };
         const existing = await tx.membership.findUnique({ where: key });
         const fields = { role: inv.role, adminAccess: inv.role === "ADMIN" ? inv.adminAccess || "full" : null, status: "active", invitedById: inv.invitedById };
-        // an owner stays the owner; anyone else gets the invited role
+        // an owner stays the owner; anyone else gets the invited role (Fleet's own decision, clearing any company-admin mark)
         const membership = existing
           ? existing.role === "COMPANY_OWNER"
             ? await tx.membership.update({ where: key, data: { status: "active" } })
-            : await tx.membership.update({ where: key, data: fields })
+            : await tx.membership.update({ where: key, data: { ...fields, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null } })
           : await tx.membership.create({ data: { userId: user.id, companyId: inv.companyId, ...fields } });
         return { membership };
       });
