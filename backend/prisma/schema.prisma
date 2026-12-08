@@ -1013,6 +1013,18 @@ model PlatformEventDelivery {
   receivedAt DateTime @default(now())
 }
 
+// The latest platform.member.changed applied per (company, person sub), kept even
+// when the person has no Fleet membership, so a late older event is skipped.
+model PlatformMemberEventMark {
+  companyId  String
+  personSub  String
+  occurredAt DateTime
+  deliveryId String
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@id([companyId, personSub])
+}
+
 // A person away on leave approved in Figbloom HR (hr.leave.approved), one
 // row per HR application; cancelled (hr.leave.cancelled) keeps the row with
 // status "cancelled". Dispatch warns when a job or vehicle is given to a

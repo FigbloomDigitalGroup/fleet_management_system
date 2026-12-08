@@ -39,6 +39,7 @@ function memoryDb({ users = [], memberships = [], tokens = [], failRaw = false }
     })),
     tokens: tokens.map((t) => ({ ...t })),
     deliveries: [],
+    marks: [],
     queue: [],
     rawQueue: [],
     teamAudit: [],
@@ -95,6 +96,18 @@ function memoryDb({ users = [], memberships = [], tokens = [], failRaw = false }
       create: async ({ data }) => state.teamAudit.push({ id: `ta${++n}`, ...data }),
     },
     platformSyncQueue: { upsert: async ({ create }) => state.queue.push(create) },
+    platformMemberEventMark: {
+      findUnique: async ({ where }) => {
+        const k = where.companyId_personSub;
+        return state.marks.find((x) => x.companyId === k.companyId && x.personSub === k.personSub) ?? null;
+      },
+      upsert: async ({ where, create, update }) => {
+        const k = where.companyId_personSub;
+        const hit = state.marks.find((x) => x.companyId === k.companyId && x.personSub === k.personSub);
+        if (hit) Object.assign(hit, update);
+        else state.marks.push({ ...create });
+      },
+    },
     platformEventDelivery: {
       findUnique: async ({ where }) => state.deliveries.find((d) => d.deliveryId === where.deliveryId) ?? null,
       create: async ({ data }) => {
@@ -374,4 +387,27 @@ test("an existing Fleet user with the same email but no Figbloom sub is never li
   assert.equal(db.state().users.find((u) => u.id === "ux").identitySub, null);
   assert.equal(db.state().memberships.length, 1);
   assert.match(warns.join("\n"), /email_not_proven/);
+});
+
+test("a removal for someone with no Fleet membership is remembered: a late older grant creates nothing", async () => {
+  const db = memoryDb(people());
+  const t1 = "2026-12-09T09:00:00.000Z";
+  const t2 = "2026-12-09T09:05:00.000Z";
+  const at = (iso) => ({ occurred_at: iso });
+  // the new person: removal (t2) arrives first, then the older grant (t1)
+  assert.equal((await apply(db, { user_sub: "sub-new", email: "new@x.test", is_admin: false, status: "removed" }, at(t2))).outcome, "not_found");
+  assert.equal((await apply(db, { user_sub: "sub-new", email: "new@x.test", is_admin: true }, at(t1))).outcome, "stale");
+  assert.equal(db.state().users.some((u) => u.identitySub === "sub-new"), false);
+  // an existing user with no membership: same
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: false, status: "removed" }, at(t2))).outcome, "not_found");
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: true }, at(t1))).outcome, "stale");
+  assert.equal(db.state().memberships.some((x) => x.userId === "ud"), false);
+});
+
+test("a legacy mark with no delivery id lets the first event at the same time apply, then orders by id", async () => {
+  const { isStale } = await import("../lib/platform/memberChanged.js");
+  const at = new Date("2026-12-09T10:00:00.000Z");
+  assert.equal(isStale({ companyAdminAt: at, companyAdminDeliveryId: null }, at, "d-x"), false);
+  assert.equal(isStale({ companyAdminAt: at, companyAdminDeliveryId: "d-x" }, at, "d-x"), true);
+  assert.equal(isStale({ companyAdminAt: at, companyAdminDeliveryId: "d-x" }, at, "d-y"), false);
 });

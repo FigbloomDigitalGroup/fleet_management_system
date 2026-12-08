@@ -15,7 +15,7 @@
 //   stays one. The last owner or full admin of a company is never demoted (logged; the event is still acknowledged).
 // - Fleet's owner role is never touched, and nobody becomes an owner from this event.
 // - Idempotent: a repeated delivery id does nothing, the same state twice changes nothing, and an event older than the
-//   last one applied for that membership is skipped (deliveries can arrive out of order; equal times are ordered by
+//   last one applied for that person in that company is skipped, even with no membership (PlatformMemberEventMark), (deliveries can arrive out of order; equal times are ordered by
 //   delivery id). occurred_at is required (400 without it). The delivery is recorded in the same transaction.
 // - A platform company not linked to Fleet, or a person with no Fleet user and nothing to grant: 200, ignored.
 // Unknown fields are ignored.
@@ -102,6 +102,15 @@ export async function applyMemberChanged(deliveryId, e, deps) {
     });
 
   const change = async (tx) => {
+      // ordered per (company, person), even with no membership: a late older grant can't undo a newer removal
+      const key = { companyId_personSub: { companyId, personSub: e.sub } };
+      const last = await tx.platformMemberEventMark.findUnique({ where: key });
+      if (last && isStale({ companyAdminAt: last.occurredAt, companyAdminDeliveryId: last.deliveryId }, at, deliveryId)) return { outcome: "stale" };
+      await tx.platformMemberEventMark.upsert({
+        where: key,
+        create: { companyId, personSub: e.sub, occurredAt: at, deliveryId },
+        update: { occurredAt: at, deliveryId },
+      });
       let user = await tx.user.findUnique({ where: { identitySub: e.sub }, select: { id: true, email: true } });
       if (!user && grant) {
         if (!e.email) return { outcome: "not_found" };
@@ -216,12 +225,16 @@ export async function applyMemberChanged(deliveryId, e, deps) {
   return { outcome: result.outcome, companyId };
 }
 
-/** Older than the last event applied to this membership; equal times are ordered by delivery id. */
+/**
+ * Older than the last event applied; equal times are ordered by delivery id (a repeat is never newer). A legacy mark
+ * with no delivery id (written before ids were kept) lets the first event at that same time apply, as in CRM; that
+ * event stores its id, so any later tie is ordered.
+ */
 export function isStale(m, at, deliveryId) {
   if (!m.companyAdminAt) return false;
   const last = new Date(m.companyAdminAt).getTime();
   if (at.getTime() !== last) return at.getTime() < last;
-  return !m.companyAdminDeliveryId || deliveryId <= m.companyAdminDeliveryId;
+  return m.companyAdminDeliveryId ? deliveryId <= m.companyAdminDeliveryId : false;
 }
 
 const record = (db, deliveryId, e, companyId, outcome) =>
