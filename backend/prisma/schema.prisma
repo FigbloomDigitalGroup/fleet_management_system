@@ -369,6 +369,8 @@ model Membership {
   accessBeforeCompanyAdmin AdminAccess?
   // occurred_at of the last platform.member.changed applied (older ones arriving late are skipped)
   companyAdminAt           DateTime?
+  // its delivery id: orders two different events with the same occurred_at
+  companyAdminDeliveryId   String?
   invitedById String?
   // When this fleet was last opened (sign-in picks the most recent one).
   lastUsedAt  DateTime?

@@ -15,7 +15,8 @@
 //   stays one. The last owner or full admin of a company is never demoted (logged; the event is still acknowledged).
 // - Fleet's owner role is never touched, and nobody becomes an owner from this event.
 // - Idempotent: a repeated delivery id does nothing, the same state twice changes nothing, and an event older than the
-//   last one applied for that membership is skipped (deliveries can arrive out of order).
+//   last one applied for that membership is skipped (deliveries can arrive out of order; equal times are ordered by
+//   delivery id). occurred_at is required (400 without it). The delivery is recorded in the same transaction.
 // - A platform company not linked to Fleet, or a person with no Fleet user and nothing to grant: 200, ignored.
 // Unknown fields are ignored.
 import bcrypt from "bcryptjs";
@@ -54,6 +55,8 @@ export function parseMemberChanged(body) {
   }
   const email = str(data.email)?.toLowerCase() ?? null;
   const at = str(event.occurred_at);
+  // occurred_at orders deliveries that arrive out of order: an undated event can't be placed, so it is refused
+  if (!at || Number.isNaN(Date.parse(at))) throw new EventRejectedError("event.occurred_at is required (an ISO 8601 time)", 400);
   return {
     tenantId,
     sub,
@@ -62,7 +65,7 @@ export function parseMemberChanged(body) {
     status: str(data.status) ?? "active",
     isAdmin,
     eventId: str(event.id)?.slice(0, 200) ?? null,
-    occurredAt: at && !Number.isNaN(Date.parse(at)) ? new Date(at) : null,
+    occurredAt: new Date(at),
   };
 }
 
@@ -79,7 +82,10 @@ function isUniqueViolation(err) {
 export async function applyMemberChanged(deliveryId, e, deps) {
   const { db, env = process.env, log = console } = deps;
   const hashPassword = deps.hashPassword ?? (() => bcrypt.hash(crypto.randomBytes(32).toString("base64url"), 10));
-  const at = e.occurredAt ?? (deps.now ? deps.now() : new Date());
+  if (!(e.occurredAt instanceof Date) || Number.isNaN(e.occurredAt.getTime())) throw new EventRejectedError("event.occurred_at is required", 400);
+  const at = e.occurredAt;
+  // what every event that reaches a membership writes: its time, and its delivery id to order equal times
+  const mark = { companyAdminAt: at, companyAdminDeliveryId: deliveryId };
   const grant = e.isAdmin && e.status === "active";
 
   const companyId = await companyForTenant(db, e.tenantId);
@@ -88,6 +94,14 @@ export async function applyMemberChanged(deliveryId, e, deps) {
   const run = () =>
     db.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`fleet-member-changed:${companyId}`}))::text AS locked`;
+      // checked again under the lock, and recorded in the same transaction as the change
+      if (await tx.platformEventDelivery.findUnique({ where: { deliveryId } })) return { outcome: "duplicate" };
+      const result = await change(tx);
+      await record(tx, deliveryId, e, companyId, result.outcome);
+      return result;
+    });
+
+  const change = async (tx) => {
       let user = await tx.user.findUnique({ where: { identitySub: e.sub }, select: { id: true, email: true } });
       if (!user && grant) {
         if (!e.email) return { outcome: "not_found" };
@@ -98,12 +112,12 @@ export async function applyMemberChanged(deliveryId, e, deps) {
       if (!user) return { outcome: "not_found" };
 
       const m = await tx.membership.findUnique({ where: { userId_companyId: { userId: user.id, companyId } } });
-      if (m?.companyAdminAt && at <= m.companyAdminAt) return { outcome: "stale" };
+      if (m && isStale(m, at, deliveryId)) return { outcome: "stale" };
 
       if (grant) {
         if (!m) {
           await tx.membership.create({
-            data: { userId: user.id, companyId, role: "ADMIN", adminAccess: "full", status: "active", companyAdmin: true, companyAdminAt: at },
+            data: { userId: user.id, companyId, role: "ADMIN", adminAccess: "full", status: "active", companyAdmin: true, ...mark },
           });
           await tx.platformSyncQueue.upsert({
             where: { kind_localId: { kind: ADDED_EMAIL_KIND, localId: addedKey(user.id, companyId) } },
@@ -116,12 +130,12 @@ export async function applyMemberChanged(deliveryId, e, deps) {
         }
         // a disabled membership is Fleet's own decision, unless the company level disabled it (see below)
         if (m.status !== "active" && !(m.companyAdmin && m.roleBeforeCompanyAdmin === null)) {
-          await tx.membership.update({ where: { id: m.id }, data: { companyAdminAt: at } });
+          await tx.membership.update({ where: { id: m.id }, data: mark });
           return { outcome: "disabled_here" };
         }
         if (m.companyAdmin || fullAdmin(m)) {
           const reenable = m.companyAdmin && m.status !== "active";
-          const data = { companyAdminAt: at };
+          const data = { ...mark };
           if (reenable) Object.assign(data, { status: "active", role: "ADMIN", adminAccess: "full" });
           await tx.membership.update({ where: { id: m.id }, data });
           if (!reenable) return { outcome: "already_admin" };
@@ -131,7 +145,7 @@ export async function applyMemberChanged(deliveryId, e, deps) {
         }
         await tx.membership.update({
           where: { id: m.id },
-          data: { role: "ADMIN", adminAccess: "full", companyAdmin: true, roleBeforeCompanyAdmin: m.role, accessBeforeCompanyAdmin: m.adminAccess ?? null, companyAdminAt: at },
+          data: { role: "ADMIN", adminAccess: "full", companyAdmin: true, roleBeforeCompanyAdmin: m.role, accessBeforeCompanyAdmin: m.adminAccess ?? null, ...mark },
         });
         await enqueueMemberSync(tx, user.id, companyId, { env });
         await enqueueStaffSync(tx, user.id, companyId, { env });
@@ -147,7 +161,7 @@ export async function applyMemberChanged(deliveryId, e, deps) {
       // not (or no longer) a company Owner or Admin
       if (!m) return { outcome: "not_found" };
       if (!m.companyAdmin || m.status !== "active") {
-        await tx.membership.update({ where: { id: m.id }, data: { companyAdminAt: at } });
+        await tx.membership.update({ where: { id: m.id }, data: mark });
         return { outcome: m.companyAdmin ? "already_removed" : "kept_fleet_admin" };
       }
       const others = await tx.membership.count({
@@ -161,8 +175,8 @@ export async function applyMemberChanged(deliveryId, e, deps) {
       if (others === 0) return { outcome: "last_admin_kept" };
       const disabled = m.roleBeforeCompanyAdmin === null;
       const data = disabled
-        ? { status: "disabled", companyAdminAt: at }
-        : { role: m.roleBeforeCompanyAdmin, adminAccess: m.accessBeforeCompanyAdmin, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, companyAdminAt: at };
+        ? { status: "disabled", ...mark }
+        : { role: m.roleBeforeCompanyAdmin, adminAccess: m.accessBeforeCompanyAdmin, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, ...mark };
       await tx.membership.update({ where: { id: m.id }, data });
       if (disabled) {
         const otherFleets = await tx.membership.count({ where: { userId: user.id, status: "active" } });
@@ -183,7 +197,7 @@ export async function applyMemberChanged(deliveryId, e, deps) {
           ? { disabled: true }
           : { disabled: false, restoredRole: m.roleBeforeCompanyAdmin, restoredAdminAccess: m.accessBeforeCompanyAdmin ?? null },
       };
-    });
+  };
 
   const result = await run().catch((err) => (isUniqueViolation(err) ? run() : Promise.reject(err)));
   if (result.outcome === "last_admin_kept") log.warn(`[platform] ${MEMBER_CHANGED}: kept the last admin of company ${companyId} (delivery ${deliveryId})`);
@@ -199,14 +213,23 @@ export async function applyMemberChanged(deliveryId, e, deps) {
     });
   }
   if (result.userId && deps.afterChange) await deps.afterChange(result.userId, companyId, result);
-  return finish(db, deliveryId, e, companyId, result.outcome);
+  return { outcome: result.outcome, companyId };
 }
+
+/** Older than the last event applied to this membership; equal times are ordered by delivery id. */
+export function isStale(m, at, deliveryId) {
+  if (!m.companyAdminAt) return false;
+  const last = new Date(m.companyAdminAt).getTime();
+  if (at.getTime() !== last) return at.getTime() < last;
+  return !m.companyAdminDeliveryId || deliveryId <= m.companyAdminDeliveryId;
+}
+
+const record = (db, deliveryId, e, companyId, outcome) =>
+  db.platformEventDelivery.create({ data: { deliveryId, eventId: e.eventId, type: MEMBER_CHANGED, companyId, personId: e.sub, outcome } });
 
 async function finish(db, deliveryId, e, companyId, outcome) {
   try {
-    await db.platformEventDelivery.create({
-      data: { deliveryId, eventId: e.eventId, type: MEMBER_CHANGED, companyId, personId: e.sub, outcome },
-    });
+    await record(db, deliveryId, e, companyId, outcome);
   } catch (err) {
     if (!isUniqueViolation(err)) throw err;
   }

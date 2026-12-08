@@ -342,3 +342,36 @@ test("outbox enqueue runs inside the transaction so a failure rolls back the mem
   assert.deepEqual([m(db, "md").role, m(db, "md").companyAdmin], ["DRIVER", false]);
   assert.equal(db.state().deliveries.length, 0);
 });
+
+test("an undated event is refused (400), not given the time it arrived", async () => {
+  assert.throws(() => parseMemberChanged(body({ user_sub: "sub-x", is_admin: true }, { occurred_at: undefined })), (err) => err.status === 400 || err.statusCode === 400 || /occurred_at/.test(err.message));
+  assert.throws(() => parseMemberChanged(body({ user_sub: "sub-x", is_admin: true }, { occurred_at: "not a time" })), /occurred_at/);
+  const db = memoryDb(people());
+  await assert.rejects(applyMemberChanged("dx", { tenantId: T1, sub: "sub-driver", isAdmin: true, status: "active", occurredAt: null }, { db, log: quiet, env: {} }), /occurred_at/);
+});
+
+test("two different events with the same occurred_at are ordered by delivery id, not dropped", async () => {
+  const db = memoryDb(people([{ id: "md", userId: "ud", companyId: "c1", role: "DRIVER" }]));
+  const at = tick();
+  const ev = (isAdmin) => parseMemberChanged(body({ user_sub: "sub-driver", is_admin: isAdmin }, { occurred_at: at }));
+  const run = (id, isAdmin) => applyMemberChanged(id, ev(isAdmin), { db, log: quiet, env: {} });
+  assert.equal((await run("t-a", true)).outcome, "made_admin");
+  assert.equal((await run("t-b", false)).outcome, "admin_removed"); // same time, later delivery id: applied
+  assert.equal(m(db, "md").role, "DRIVER");
+  assert.equal((await run("t-0", true)).outcome, "stale"); // same time, earlier delivery id: skipped
+  assert.equal(m(db, "md").role, "DRIVER");
+});
+
+test("an existing Fleet user with the same email but no Figbloom sub is never linked: left out and logged", async () => {
+  const db = memoryDb({ users: [...people().users, { id: "ux", email: "x@x.test", identitySub: null }], memberships: [owner] });
+  const warns = [];
+  const r = await applyMemberChanged("dl", parseMemberChanged(body({ user_sub: "sub-x", email: "X@x.test", is_admin: true })), {
+    db,
+    env: {},
+    log: { ...quiet, warn: (s) => warns.push(s) },
+  });
+  assert.equal(r.outcome, "left_out");
+  assert.equal(db.state().users.find((u) => u.id === "ux").identitySub, null);
+  assert.equal(db.state().memberships.length, 1);
+  assert.match(warns.join("\n"), /email_not_proven/);
+});
