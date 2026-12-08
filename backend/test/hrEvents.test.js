@@ -249,3 +249,32 @@ test("HR leave in one fleet is recorded for that fleet only", async () => {
   assert.ok(await leaveWarning(db, { companyId: "c2", userId: "drv", date: "2026-11-21" }));
   assert.equal(await leaveWarning(db, { companyId: "c1", userId: "drv", date: "2026-11-21" }), null);
 });
+
+test("hr.employee.left clears companyAdmin markers on active and already-disabled memberships", async () => {
+  const { db, send } = setup();
+  Object.assign(membershipOf(db.state(), "drv"), {
+    role: "ADMIN",
+    adminAccess: "full",
+    companyAdmin: true,
+    roleBeforeCompanyAdmin: "DRIVER",
+    accessBeforeCompanyAdmin: null,
+  });
+  Object.assign(membershipOf(db.state(), "mech"), {
+    role: "ADMIN",
+    adminAccess: "full",
+    status: "disabled",
+    companyAdmin: true,
+    roleBeforeCompanyAdmin: null,
+    accessBeforeCompanyAdmin: null,
+  });
+
+  const activeRes = await send(left("drv"), { delivery: "hr-ca-1" });
+  assert.equal(activeRes.body.outcome, "deactivated");
+  const drvM = membershipOf(db.state(), "drv");
+  assert.deepEqual([drvM.status, drvM.companyAdmin, drvM.roleBeforeCompanyAdmin, drvM.accessBeforeCompanyAdmin], ["disabled", false, null, null]);
+
+  const disabledRes = await send(left("mech"), { delivery: "hr-ca-2" });
+  assert.equal(disabledRes.body.outcome, "already_inactive");
+  const mechM = membershipOf(db.state(), "mech");
+  assert.deepEqual([mechM.status, mechM.companyAdmin, mechM.roleBeforeCompanyAdmin, mechM.accessBeforeCompanyAdmin], ["disabled", false, null, null]);
+});

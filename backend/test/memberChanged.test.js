@@ -11,8 +11,39 @@ const T1 = "11111111-1111-4111-8111-111111111111";
 let clock = Date.parse("2026-12-08T10:00:00Z");
 const tick = () => new Date((clock += 1000)).toISOString();
 
-function memoryDb({ users = [], memberships = [] } = {}) {
-  let state = { users: users.map((u) => ({ ...u })), memberships: memberships.map((m) => ({ companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, companyAdminAt: null, adminAccess: null, status: "active", ...m })), deliveries: [], queue: [] };
+function matchWhere(row, where) {
+  if (!where) return true;
+  for (const [k, v] of Object.entries(where)) {
+    if (k === "OR") {
+      if (!v.some((clause) => matchWhere(row, clause))) return false;
+    } else if (v && typeof v === "object" && "not" in v) {
+      if (row[k] === v.not) return false;
+    } else if (row[k] !== v) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function memoryDb({ users = [], memberships = [], tokens = [], failRaw = false } = {}) {
+  let state = {
+    users: users.map((u) => ({ ...u })),
+    memberships: memberships.map((m) => ({
+      companyAdmin: false,
+      roleBeforeCompanyAdmin: null,
+      accessBeforeCompanyAdmin: null,
+      companyAdminAt: null,
+      adminAccess: null,
+      status: "active",
+      ...m,
+    })),
+    tokens: tokens.map((t) => ({ ...t })),
+    deliveries: [],
+    queue: [],
+    rawQueue: [],
+    teamAudit: [],
+    locks: 0,
+  };
   let n = 0;
   const db = {
     state: () => state,
@@ -24,6 +55,15 @@ function memoryDb({ users = [], memberships = [] } = {}) {
         state = snap;
         throw err;
       }
+    },
+    async $queryRaw() {
+      state.locks++;
+      return [{ locked: "" }];
+    },
+    async $executeRaw(_strings, ...values) {
+      if (failRaw) throw new Error("outbox write failed");
+      state.rawQueue.push(values.slice(0, 3));
+      return 1;
     },
     platformLink: { findFirst: async ({ where }) => (where.kind === "tenant" && where.platformId === T1 ? { localId: "c1" } : null) },
     user: {
@@ -42,10 +82,17 @@ function memoryDb({ users = [], memberships = [] } = {}) {
       },
       create: async ({ data }) => state.memberships.push({ id: `m${++n}`, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, ...data }),
       update: async ({ where, data }) => Object.assign(state.memberships.find((m) => m.id === where.id), data),
-      count: async ({ where }) =>
-        state.memberships.filter(
-          (m) => m.companyId === where.companyId && m.status === where.status && m.id !== where.id.not && where.OR.some((o) => m.role === o.role && (o.adminAccess === undefined || m.adminAccess === o.adminAccess)),
-        ).length,
+      count: async ({ where }) => state.memberships.filter((m) => matchWhere(m, where)).length,
+    },
+    refreshToken: {
+      updateMany: async ({ where, data }) => {
+        const hit = state.tokens.filter((t) => matchWhere(t, where));
+        hit.forEach((t) => Object.assign(t, data));
+        return { count: hit.length };
+      },
+    },
+    teamAuditLog: {
+      create: async ({ data }) => state.teamAudit.push({ id: `ta${++n}`, ...data }),
     },
     platformSyncQueue: { upsert: async ({ create }) => state.queue.push(create) },
     platformEventDelivery: {
@@ -61,7 +108,7 @@ function memoryDb({ users = [], memberships = [] } = {}) {
 
 const body = (data, extra = {}) => ({ event: { type: MEMBER_CHANGED, id: "e1", occurred_at: tick(), platform_tenant_id: T1, tenant_id: T1, data: { status: "active", ...data }, ...extra } });
 let d = 0;
-const apply = (db, data, extra) => applyMemberChanged(`d${++d}`, parseMemberChanged(body(data, extra)), { db, log: quiet });
+const apply = (db, data, extra, depsExtra = {}) => applyMemberChanged(`d${++d}`, parseMemberChanged(body(data, extra)), { db, log: quiet, env: {}, ...depsExtra });
 const owner = { id: "mo", userId: "uo", companyId: "c1", role: "COMPANY_OWNER" };
 const people = (more = []) => ({
   users: [{ id: "uo", identitySub: "sub-owner", email: "o@x.test" }, { id: "ud", identitySub: "sub-driver", email: "d@x.test" }, { id: "ua", identitySub: "sub-admin", email: "a@x.test" }],
@@ -170,4 +217,128 @@ test("the webhook: 503 while PLATFORM_EVENTS is off, applied once, a repeated de
   r = res();
   await make({ PLATFORM_EVENTS: "on" })(signed(body({ user_sub: "sub-driver" }), "x2"), r);
   assert.equal(r.statusCode, 400);
+});
+
+test("per-company advisory lock is acquired on each transaction", async () => {
+  const db = memoryDb(people([{ id: "md", userId: "ud", companyId: "c1", role: "DRIVER" }]));
+  await apply(db, { user_sub: "sub-driver", is_admin: true });
+  await apply(db, { user_sub: "sub-driver", is_admin: false });
+  assert.equal(db.state().locks, 2);
+});
+
+test("legacy ADMIN rows with adminAccess:null count as full admins (unmarked on grant, counted in last-admin guard)", async () => {
+  const db = memoryDb({
+    users: people().users,
+    memberships: [
+      { id: "ma", userId: "ua", companyId: "c1", role: "ADMIN", adminAccess: null, status: "active" },
+      { id: "md", userId: "ud", companyId: "c1", role: "DRIVER", status: "active" },
+    ],
+  });
+  // Legacy ADMIN with adminAccess:null is already a full admin: must NOT be marked companyAdmin
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: true })).outcome, "already_admin");
+  assert.equal(m(db, "ma").companyAdmin, false);
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: false })).outcome, "kept_fleet_admin");
+  assert.equal(m(db, "ma").role, "ADMIN");
+
+  // Promote driver, then demote: legacy ADMIN with adminAccess:null counts as another full admin (not last_admin_kept)
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: true })).outcome, "made_admin");
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: false })).outcome, "admin_removed");
+  assert.equal(m(db, "md").role, "DRIVER");
+});
+
+test("parseMemberChanged accepts is_owner fallback only when is_admin is undefined", () => {
+  assert.equal(parseMemberChanged(body({ user_sub: "sub-x", is_owner: true })).isAdmin, true);
+  assert.equal(parseMemberChanged(body({ user_sub: "sub-x", is_owner: false })).isAdmin, false);
+  assert.equal(parseMemberChanged(body({ user_sub: "sub-x", is_admin: false, is_owner: true })).isAdmin, false);
+  assert.throws(() => parseMemberChanged(body({ user_sub: "sub-x", is_admin: null, is_owner: true })), /is_admin/);
+  assert.throws(() => parseMemberChanged(body({ user_sub: "sub-x", is_admin: "true", is_owner: true })), /is_admin/);
+  assert.throws(() => parseMemberChanged(body({ user_sub: "sub-x", is_owner: "true" })), /is_admin/);
+});
+
+test("already_admin is a true no-op (no afterChange, no sync queue, no audit); actual changes write TeamAuditLog", async () => {
+  const db = memoryDb(people([{ id: "ma", userId: "ua", companyId: "c1", role: "ADMIN", adminAccess: "full" }, { id: "md", userId: "ud", companyId: "c1", role: "DRIVER" }]));
+  const afterCalls = [];
+  const env = { PLATFORM_MEMBERS: "on", HR_INTEGRATION_ENABLED: "true" };
+  const depsExtra = { env, afterChange: async (userId, companyId, res) => afterCalls.push([userId, companyId, res.outcome]) };
+
+  // Existing Fleet full admin -> already_admin: no afterChange, no outbox rows, no TeamAuditLog
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: true }, {}, depsExtra)).outcome, "already_admin");
+  assert.equal(afterCalls.length, 0);
+  assert.equal(db.state().rawQueue.length, 0);
+  assert.equal(db.state().teamAudit.length, 0);
+
+  // Promote driver -> made_admin, then repeat -> already_admin
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: true }, {}, depsExtra)).outcome, "made_admin");
+  assert.equal(afterCalls.length, 1);
+  assert.equal(db.state().teamAudit.length, 1);
+  assert.deepEqual([db.state().teamAudit[0].action, db.state().teamAudit[0].targetUserId, db.state().teamAudit[0].email], ["company_admin_granted", "ud", "d@x.test"]);
+
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: true }, {}, depsExtra)).outcome, "already_admin");
+  assert.equal(afterCalls.length, 1);
+  assert.equal(db.state().teamAudit.length, 1);
+
+  // Demote driver -> admin_removed
+  assert.equal((await apply(db, { user_sub: "sub-driver", is_admin: false }, {}, depsExtra)).outcome, "admin_removed");
+  assert.equal(afterCalls.length, 2);
+  assert.equal(db.state().teamAudit[1].action, "company_admin_removed");
+
+  // Add brand-new admin -> added_admin
+  assert.equal((await apply(db, { user_sub: "sub-new", email: "new@x.test", name: "New", is_admin: true }, {}, depsExtra)).outcome, "added_admin");
+  assert.equal(afterCalls.length, 3);
+  assert.equal(db.state().teamAudit[2].action, "company_admin_added");
+});
+
+test("disabling a company-admin membership revokes refresh tokens only when no other active fleet remains", async () => {
+  const db = memoryDb({
+    ...people([
+      { id: "mc1", userId: "ua", companyId: "c1", role: "ADMIN", adminAccess: "full", companyAdmin: true, roleBeforeCompanyAdmin: null },
+    ]),
+    tokens: [{ id: "t1", userId: "ua", revoked: false }],
+  });
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: false, status: "removed" })).outcome, "admin_removed");
+  assert.equal(m(db, "mc1").status, "disabled");
+  assert.equal(db.state().tokens[0].revoked, true);
+
+  // With another active membership in c2: tokens stay active
+  const db2 = memoryDb({
+    ...people([
+      { id: "mc1", userId: "ua", companyId: "c1", role: "ADMIN", adminAccess: "full", companyAdmin: true, roleBeforeCompanyAdmin: null },
+      { id: "mc2", userId: "ua", companyId: "c2", role: "OPERATOR", status: "active" },
+    ]),
+    tokens: [{ id: "t2", userId: "ua", revoked: false }],
+  });
+  assert.equal((await apply(db2, { user_sub: "sub-admin", is_admin: false, status: "removed" })).outcome, "admin_removed");
+  assert.equal(m(db2, "mc1").status, "disabled");
+  assert.equal(db2.state().tokens[0].revoked, false);
+});
+
+test("status !== active does not enqueue member sync when restoring a prior active Fleet role, but does when disabling", async () => {
+  const env = { PLATFORM_MEMBERS: "on", HR_INTEGRATION_ENABLED: "true" };
+  const db = memoryDb(people([{ id: "ma", userId: "ua", companyId: "c1", role: "OPERATOR" }]));
+  await apply(db, { user_sub: "sub-admin", is_admin: true }, {}, { env });
+  db.state().rawQueue.length = 0;
+
+  // Removed at company level, restored to active OPERATOR: must NOT enqueue "member" sync (would reactivate on platform)
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: false, status: "removed" }, {}, { env })).outcome, "admin_removed");
+  assert.deepEqual([m(db, "ma").role, m(db, "ma").status], ["OPERATOR", "active"]);
+  assert.deepEqual(db.state().rawQueue.map(([kind]) => kind), ["staff"]);
+
+  // Demoted while still active: DOES enqueue both "member" and "staff" sync
+  await apply(db, { user_sub: "sub-admin", is_admin: true }, {}, { env });
+  db.state().rawQueue.length = 0;
+  assert.equal((await apply(db, { user_sub: "sub-admin", is_admin: false, status: "active" }, {}, { env })).outcome, "admin_removed");
+  assert.deepEqual(db.state().rawQueue.map(([kind]) => kind), ["member", "staff"]);
+
+  // Joined via companyAdmin and removed at company level -> disabled: DOES enqueue "member" (reports removed) and "staff"
+  await apply(db, { user_sub: "sub-new", email: "n@x.test", is_admin: true }, {}, { env });
+  db.state().rawQueue.length = 0;
+  assert.equal((await apply(db, { user_sub: "sub-new", is_admin: false, status: "removed" }, {}, { env })).outcome, "admin_removed");
+  assert.deepEqual(db.state().rawQueue.map(([kind]) => kind), ["member", "staff"]);
+});
+
+test("outbox enqueue runs inside the transaction so a failure rolls back the membership change", async () => {
+  const db = memoryDb({ ...people([{ id: "md", userId: "ud", companyId: "c1", role: "DRIVER" }]), failRaw: true });
+  await assert.rejects(apply(db, { user_sub: "sub-driver", is_admin: true }, {}, { env: { PLATFORM_MEMBERS: "on" } }), /outbox write failed/);
+  assert.deepEqual([m(db, "md").role, m(db, "md").companyAdmin], ["DRIVER", false]);
+  assert.equal(db.state().deliveries.length, 0);
 });

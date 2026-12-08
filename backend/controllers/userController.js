@@ -180,7 +180,10 @@ export async function updateAdminAccess(req, res) {
     }
     const admin = await findMember(prisma, { userId: String(req.params.id), role: "ADMIN", ...tenantScope(req) }, { user: {} });
     if (!admin) return res.status(404).json({ error: "Admin not found" });
-    await prisma.membership.update({ where: { id: admin.membershipId }, data: { adminAccess } });
+    await prisma.membership.update({
+      where: { id: admin.membershipId },
+      data: { adminAccess, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null },
+    });
     // full access makes them an admin for the ERP portal (PLATFORM_MEMBERS)
     await enqueueMemberSyncSafely(prisma, admin.id, admin.companyId);
     return res.json(toApi(await findMember(prisma, { id: admin.membershipId })));
@@ -263,7 +266,10 @@ export async function updateTeamMember(req, res) {
     const member = await findMember(prisma, { userId: String(req.params.id), role: { in: TEAM_ROLES }, ...tenantScope(req) }, { user: {} });
     if (!member) return res.status(404).json({ error: "Team member not found" });
     if (member.id === req.user.id) return res.status(400).json({ error: "You can't change your own role" });
-    await prisma.membership.update({ where: { id: member.membershipId }, data: { role, adminAccess } });
+    await prisma.membership.update({
+      where: { id: member.membershipId },
+      data: { role, adminAccess, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null },
+    });
     if (member.role !== role) await enqueueStaffSyncSafely(prisma, member.id, member.companyId);
     await enqueueMemberSyncSafely(prisma, member.id, member.companyId);
     return res.json(toApi(await findMember(prisma, { id: member.membershipId }, { user: TEAM_FIELDS })));
@@ -288,7 +294,10 @@ export async function setPersonStatus(req, res) {
     if (!person) return res.status(404).json({ error: "Person not found" });
     if (person.id === req.user.id) return res.status(400).json({ error: "You can't switch off your own account" });
     if (person.status === status) return res.json({ id: person.id, status });
-    await prisma.membership.update({ where: { id: person.membershipId }, data: { status: status === "active" ? "active" : "disabled" } });
+    await prisma.membership.update({
+      where: { id: person.membershipId },
+      data: { status: status === "active" ? "active" : "disabled", companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null },
+    });
     if (status === "inactive") {
       const otherFleets = await prisma.membership.count({ where: { userId: person.id, status: "active" } });
       if (!otherFleets) await prisma.refreshToken.updateMany({ where: { userId: person.id, revoked: false }, data: { revoked: true } });

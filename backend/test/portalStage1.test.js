@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey, waitSeconds, recordTenantLink } from "../lib/platform/members.js";
+import { memberReport, sendMemberRow, RetryLater, enqueueMemberSync, memberKey, waitSeconds, recordTenantLink, loadMemberForSync } from "../lib/platform/members.js";
 import { checkTenantLinkIndex } from "../lib/platform/store.js";
 import { processQueue } from "../lib/platform/outbox.js";
 import { PlatformError } from "../lib/platform/client.js";
@@ -38,18 +38,38 @@ test("everything is off by default; auto sign-in follows COGNITO_SIGN_IN unless 
 
 // ---- member reports
 
-test("memberReport: only Figbloom accounts; drivers, disabled people and inactive accounts are removed; admin = owner or full admin", () => {
+test("memberReport: only Figbloom accounts; drivers, disabled people and inactive accounts are removed; admin = owner or Fleet-assigned full admin (not companyAdmin)", async () => {
   const p = (membership, extra = {}) => ({ identitySub: SUB_A, userStatus: "active", membership, ...extra });
   assert.equal(memberReport(null), null);
   assert.equal(memberReport(p({ role: "ADMIN", status: "active" }, { identitySub: null })), null);
   assert.deepEqual(memberReport(p({ role: "COMPANY_OWNER", status: "active" })), { sub: SUB_A, status: "active", is_admin: true });
   assert.deepEqual(memberReport(p({ role: "ADMIN", adminAccess: "full", status: "active" })), { sub: SUB_A, status: "active", is_admin: true });
+  assert.deepEqual(memberReport(p({ role: "ADMIN", adminAccess: "full", status: "active", companyAdmin: false })), { sub: SUB_A, status: "active", is_admin: true });
+  assert.deepEqual(memberReport(p({ role: "ADMIN", adminAccess: "full", status: "active", companyAdmin: true })), { sub: SUB_A, status: "active", is_admin: false });
   assert.deepEqual(memberReport(p({ role: "ADMIN", adminAccess: "viewer", status: "active" })), { sub: SUB_A, status: "active", is_admin: false });
   assert.deepEqual(memberReport(p({ role: "ACCOUNTANT", status: "active" })), { sub: SUB_A, status: "active", is_admin: false });
   assert.equal(memberReport(p({ role: "DRIVER", status: "active" })).status, "removed");
   assert.equal(memberReport(p({ role: "ADMIN", status: "disabled" })).status, "removed");
   assert.equal(memberReport(p({ role: "ADMIN", status: "active" }, { userStatus: "inactive" })).status, "removed");
   assert.deepEqual(memberReport(p(null)), { sub: SUB_A, status: "removed", is_admin: false });
+
+  // loadMemberForSync selects companyAdmin so memberReport sees it
+  let selected;
+  const loaded = await loadMemberForSync(
+    {
+      user: { findUnique: async () => ({ identitySub: SUB_A, status: "active" }) },
+      membership: {
+        findUnique: async ({ select }) => {
+          selected = select;
+          return { role: "ADMIN", adminAccess: "full", status: "active", companyAdmin: true };
+        },
+      },
+    },
+    "u1",
+    "c1"
+  );
+  assert.equal(selected.companyAdmin, true);
+  assert.deepEqual(memberReport(loaded), { sub: SUB_A, status: "active", is_admin: false });
 });
 
 function memberDeps({ person, link = { linked: true, pending: false }, fail } = {}) {
@@ -362,9 +382,9 @@ test("set-up makes an active company from the profile, the owner first as owner,
   assert.equal(company.status, "active");
   assert.ok(db.s.links.some((l) => l.kind === "tenant" && l.platformId === T1 && l.localId === company.id));
   assert.ok(db.s.links.some((l) => l.kind === "platform_setup" && l.localId === company.id));
-  const roleOf = (email) => db.s.memberships.find((m) => m.userId === db.s.users.find((u) => u.email === email).id).role;
-  assert.equal(roleOf("owner@acme.test"), "COMPANY_OWNER");
-  assert.equal(roleOf("second@acme.test"), "ADMIN");
+  const memberOf = (email) => db.s.memberships.find((m) => m.userId === db.s.users.find((u) => u.email === email).id);
+  assert.deepEqual([memberOf("owner@acme.test").role, memberOf("owner@acme.test").companyAdmin], ["COMPANY_OWNER", false]);
+  assert.deepEqual([memberOf("second@acme.test").role, memberOf("second@acme.test").companyAdmin], ["ADMIN", true]);
   assert.equal(db.s.users.find((u) => u.email === "owner@acme.test").identitySub, SUB_A);
   assert.equal(calls.emails.length, 2);
   assert.deepEqual(calls.links, [[T1, { local_tenant_id: company.id, local_slug: "acme" }, 0]], "linked back before anyone was emailed");
@@ -376,6 +396,28 @@ test("set-up makes an active company from the profile, the owner first as owner,
   assert.equal(db.s.companies.length, 1);
   assert.equal(db.s.memberships.length, 2);
   assert.equal(calls.emails.length, 2);
+});
+
+test("set-up on an existing company with an owner marks added company owner/admin as companyAdmin:true, other roles false", async () => {
+  const db = setUpDb({
+    companies: [{ id: "c1", name: "Existing", slug: "existing" }],
+    users: [{ id: "u0", email: "orig@acme.test", identitySub: "00000000-0000-4000-8000-000000000000", fullName: "Orig", status: "active" }],
+    memberships: [{ id: "m0", userId: "u0", companyId: "c1", role: "COMPANY_OWNER", status: "active", companyAdmin: false }],
+    links: [{ kind: "tenant", localId: "c1", platformId: T1 }],
+  });
+  const { deps } = setUpDeps(db);
+  const ev = event({
+    admins: [
+      { email: "owner@acme.test", name: "Co Owner", role: "owner" },
+      { email: "second@acme.test", name: "Co Admin", role: "admin" },
+      { email: "prod@acme.test", name: "Prod Admin", role: "product_admin" },
+    ],
+  });
+  await setUpFromPlatform("d-existing", parseModuleEnabled(ev), deps);
+  const memberOf = (email) => db.s.memberships.find((m) => m.userId === db.s.users.find((u) => u.email === email).id);
+  assert.deepEqual([memberOf("owner@acme.test").role, memberOf("owner@acme.test").companyAdmin], ["ADMIN", true]);
+  assert.deepEqual([memberOf("second@acme.test").role, memberOf("second@acme.test").companyAdmin], ["ADMIN", true]);
+  assert.deepEqual([memberOf("prod@acme.test").role, memberOf("prod@acme.test").companyAdmin], ["ADMIN", false]);
 });
 
 test("set-up of a company Fleet has: the name is kept, an existing member keeps their role, an email linked to another account is left out, an unproven email is never linked", async () => {

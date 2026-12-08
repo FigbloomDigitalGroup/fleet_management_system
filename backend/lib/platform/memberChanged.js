@@ -21,12 +21,21 @@
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
 import { adminUser, addedKey, ADDED_EMAIL_KIND, companyForTenant, EventRejectedError } from "./moduleEnabled.js";
+import { enqueueMemberSync } from "./members.js";
+import { enqueueStaffSync } from "./staffEvents.js";
+import { teamAudit } from "../memberships.js";
 
 export const MEMBER_CHANGED = "platform.member.changed";
 
 const SUB = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const str = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
+
+const AUDIT_ACTION = {
+  added_admin: "company_admin_added",
+  made_admin: "company_admin_granted",
+  admin_removed: "company_admin_removed",
+};
 
 /** The body of a member.changed delivery -> { tenantId, sub, email, name, status, isAdmin, eventId, occurredAt }. */
 export function parseMemberChanged(body) {
@@ -35,7 +44,14 @@ export function parseMemberChanged(body) {
   const tenantId = str(event.platform_tenant_id) ?? str(event.tenant_id);
   const sub = str(data.user_sub);
   if (!tenantId || !sub || !SUB.test(sub)) throw new EventRejectedError("platform_tenant_id and data.user_sub are required", 400);
-  if (typeof data.is_admin !== "boolean") throw new EventRejectedError("data.is_admin must be true or false", 400);
+  let isAdmin;
+  if (typeof data.is_admin === "boolean") {
+    isAdmin = data.is_admin;
+  } else if (data.is_admin === undefined && typeof data.is_owner === "boolean") {
+    isAdmin = data.is_owner;
+  } else {
+    throw new EventRejectedError("data.is_admin must be true or false", 400);
+  }
   const email = str(data.email)?.toLowerCase() ?? null;
   const at = str(event.occurred_at);
   return {
@@ -44,24 +60,24 @@ export function parseMemberChanged(body) {
     email: email && EMAIL.test(email) && email.length <= 254 ? email : null,
     name: str(data.name)?.slice(0, 200) ?? null,
     status: str(data.status) ?? "active",
-    isAdmin: data.is_admin === true,
+    isAdmin,
     eventId: str(event.id)?.slice(0, 200) ?? null,
     occurredAt: at && !Number.isNaN(Date.parse(at)) ? new Date(at) : null,
   };
 }
 
-const fullAdmin = (m) => m.status === "active" && (m.role === "COMPANY_OWNER" || (m.role === "ADMIN" && m.adminAccess === "full"));
+const fullAdmin = (m) => m.status === "active" && (m.role === "COMPANY_OWNER" || (m.role === "ADMIN" && (m.adminAccess ?? "full") === "full"));
 
 function isUniqueViolation(err) {
   return err?.code === "P2002" || err?.cause?.code === "23505" || /unique constraint/i.test(err?.message ?? "");
 }
 
 /**
- * Applies one delivery. deps: db, hashPassword?, log?, now?, afterChange?(userId, companyId) (member reports, staff sync).
+ * Applies one delivery. deps: db, env?, hashPassword?, log?, now?, afterChange?(userId, companyId, result) (e.g. added email).
  * -> { outcome, companyId? }
  */
 export async function applyMemberChanged(deliveryId, e, deps) {
-  const { db, log = console } = deps;
+  const { db, env = process.env, log = console } = deps;
   const hashPassword = deps.hashPassword ?? (() => bcrypt.hash(crypto.randomBytes(32).toString("base64url"), 10));
   const at = e.occurredAt ?? (deps.now ? deps.now() : new Date());
   const grant = e.isAdmin && e.status === "active";
@@ -71,7 +87,8 @@ export async function applyMemberChanged(deliveryId, e, deps) {
 
   const run = () =>
     db.$transaction(async (tx) => {
-      let user = await tx.user.findUnique({ where: { identitySub: e.sub }, select: { id: true } });
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${`fleet-member-changed:${companyId}`}))::text AS locked`;
+      let user = await tx.user.findUnique({ where: { identitySub: e.sub }, select: { id: true, email: true } });
       if (!user && grant) {
         if (!e.email) return { outcome: "not_found" };
         const found = await adminUser(tx, { email: e.email, name: e.name }, { sub: e.sub, created: false }, hashPassword);
@@ -93,7 +110,9 @@ export async function applyMemberChanged(deliveryId, e, deps) {
             create: { kind: ADDED_EMAIL_KIND, localId: addedKey(user.id, companyId), companyId },
             update: {},
           });
-          return { outcome: "added_admin", userId: user.id };
+          await enqueueMemberSync(tx, user.id, companyId, { env });
+          await enqueueStaffSync(tx, user.id, companyId, { env });
+          return { outcome: "added_admin", userId: user.id, email: user.email, syncMember: true, audit: { role: "ADMIN", adminAccess: "full" } };
         }
         // a disabled membership is Fleet's own decision, unless the company level disabled it (see below)
         if (m.status !== "active" && !(m.companyAdmin && m.roleBeforeCompanyAdmin === null)) {
@@ -101,16 +120,28 @@ export async function applyMemberChanged(deliveryId, e, deps) {
           return { outcome: "disabled_here" };
         }
         if (m.companyAdmin || fullAdmin(m)) {
+          const reenable = m.companyAdmin && m.status !== "active";
           const data = { companyAdminAt: at };
-          if (m.companyAdmin && m.status !== "active") Object.assign(data, { status: "active", role: "ADMIN", adminAccess: "full" });
+          if (reenable) Object.assign(data, { status: "active", role: "ADMIN", adminAccess: "full" });
           await tx.membership.update({ where: { id: m.id }, data });
-          return { outcome: data.status ? "made_admin" : "already_admin", userId: user.id };
+          if (!reenable) return { outcome: "already_admin" };
+          await enqueueMemberSync(tx, user.id, companyId, { env });
+          await enqueueStaffSync(tx, user.id, companyId, { env });
+          return { outcome: "made_admin", userId: user.id, email: user.email, syncMember: true, audit: { reenabled: true, role: "ADMIN", adminAccess: "full" } };
         }
         await tx.membership.update({
           where: { id: m.id },
           data: { role: "ADMIN", adminAccess: "full", companyAdmin: true, roleBeforeCompanyAdmin: m.role, accessBeforeCompanyAdmin: m.adminAccess ?? null, companyAdminAt: at },
         });
-        return { outcome: "made_admin", userId: user.id };
+        await enqueueMemberSync(tx, user.id, companyId, { env });
+        await enqueueStaffSync(tx, user.id, companyId, { env });
+        return {
+          outcome: "made_admin",
+          userId: user.id,
+          email: user.email,
+          syncMember: true,
+          audit: { previousRole: m.role, previousAdminAccess: m.adminAccess ?? null, role: "ADMIN", adminAccess: "full" },
+        };
       }
 
       // not (or no longer) a company Owner or Admin
@@ -120,21 +151,54 @@ export async function applyMemberChanged(deliveryId, e, deps) {
         return { outcome: m.companyAdmin ? "already_removed" : "kept_fleet_admin" };
       }
       const others = await tx.membership.count({
-        where: { companyId, status: "active", id: { not: m.id }, OR: [{ role: "COMPANY_OWNER" }, { role: "ADMIN", adminAccess: "full" }] },
+        where: {
+          companyId,
+          status: "active",
+          id: { not: m.id },
+          OR: [{ role: "COMPANY_OWNER" }, { role: "ADMIN", OR: [{ adminAccess: "full" }, { adminAccess: null }] }],
+        },
       });
       if (others === 0) return { outcome: "last_admin_kept" };
-      const data =
-        m.roleBeforeCompanyAdmin === null
-          ? { status: "disabled", companyAdminAt: at }
-          : { role: m.roleBeforeCompanyAdmin, adminAccess: m.accessBeforeCompanyAdmin, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, companyAdminAt: at };
+      const disabled = m.roleBeforeCompanyAdmin === null;
+      const data = disabled
+        ? { status: "disabled", companyAdminAt: at }
+        : { role: m.roleBeforeCompanyAdmin, adminAccess: m.accessBeforeCompanyAdmin, companyAdmin: false, roleBeforeCompanyAdmin: null, accessBeforeCompanyAdmin: null, companyAdminAt: at };
       await tx.membership.update({ where: { id: m.id }, data });
-      return { outcome: "admin_removed", userId: user.id };
+      if (disabled) {
+        const otherFleets = await tx.membership.count({ where: { userId: user.id, status: "active" } });
+        if (!otherFleets) await tx.refreshToken.updateMany({ where: { userId: user.id, revoked: false }, data: { revoked: true } });
+      }
+      // Only report back to the platform when the person is still active in the company or their membership was
+      // disabled here: if they were removed/suspended at the company level and restored to a prior Fleet role,
+      // reporting status:"active" would reactivate them on the platform.
+      const syncMember = disabled || e.status === "active";
+      if (syncMember) await enqueueMemberSync(tx, user.id, companyId, { env });
+      await enqueueStaffSync(tx, user.id, companyId, { env });
+      return {
+        outcome: "admin_removed",
+        userId: user.id,
+        email: user.email,
+        syncMember,
+        audit: disabled
+          ? { disabled: true }
+          : { disabled: false, restoredRole: m.roleBeforeCompanyAdmin, restoredAdminAccess: m.accessBeforeCompanyAdmin ?? null },
+      };
     });
 
   const result = await run().catch((err) => (isUniqueViolation(err) ? run() : Promise.reject(err)));
   if (result.outcome === "last_admin_kept") log.warn(`[platform] ${MEMBER_CHANGED}: kept the last admin of company ${companyId} (delivery ${deliveryId})`);
   if (result.outcome === "left_out") log.warn(`[platform] ${MEMBER_CHANGED}: a company admin of ${e.tenantId} was left out of Fleet (${result.reason})`);
-  if (result.userId && deps.afterChange) await deps.afterChange(result.userId, companyId);
+  if (AUDIT_ACTION[result.outcome]) {
+    await teamAudit(db, {
+      companyId,
+      actorUserId: null,
+      action: AUDIT_ACTION[result.outcome],
+      targetUserId: result.userId,
+      email: result.email ?? e.email ?? null,
+      details: { source: MEMBER_CHANGED, deliveryId, ...result.audit },
+    });
+  }
+  if (result.userId && deps.afterChange) await deps.afterChange(result.userId, companyId, result);
   return finish(db, deliveryId, e, companyId, result.outcome);
 }
 

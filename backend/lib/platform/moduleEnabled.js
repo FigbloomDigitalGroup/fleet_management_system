@@ -413,7 +413,8 @@ export async function setUpFromPlatform(deliveryId, e, deps) {
         if (member) return { leftOut: "already_in_company" };
         const hasOwner = await tx.membership.findFirst({ where: { companyId, role: "COMPANY_OWNER" }, select: { id: true } });
         const role = hasOwner ? "ADMIN" : "COMPANY_OWNER";
-        await tx.membership.create({ data: { userId: user.id, companyId, role, adminAccess: role === "ADMIN" ? "full" : null, status: "active" } });
+        const companyAdmin = role === "ADMIN" && (admin.role === "owner" || admin.role === "admin");
+        await tx.membership.create({ data: { userId: user.id, companyId, role, adminAccess: role === "ADMIN" ? "full" : null, status: "active", companyAdmin } });
         // the "You've been added" email, owed from the moment they are in (same transaction): sent below, and by the
         // outbox if anything fails before it goes
         await tx.platformSyncQueue.upsert({

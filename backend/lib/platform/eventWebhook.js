@@ -71,7 +71,7 @@ export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent
     }
     try {
       if (await deliveryApplied(db, delivery)) return res.json({ ok: true, applied: false, outcome: "duplicate" });
-      const result = await applyMemberChanged(delivery, parseMemberChanged(body), { db, log });
+      const result = await applyMemberChanged(delivery, parseMemberChanged(body), { db, env, log });
       const applied = ["added_admin", "made_admin", "admin_removed"].includes(result.outcome);
       return res.json({ ok: true, applied, outcome: result.outcome, ...(result.companyId ? { companyId: result.companyId } : {}) });
     } catch (err) {
