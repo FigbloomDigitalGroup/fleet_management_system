@@ -369,6 +369,8 @@ model Membership {
   accessBeforeCompanyAdmin AdminAccess?
   // occurred_at of the last platform.member.changed applied (older ones arriving late are skipped)
   companyAdminAt           DateTime?
+  // its delivery id: orders two different events with the same occurred_at
+  companyAdminDeliveryId   String?
   invitedById String?
   // When this fleet was last opened (sign-in picks the most recent one).
   lastUsedAt  DateTime?
@@ -1009,6 +1011,18 @@ model PlatformEventDelivery {
   personId   String?
   outcome    String
   receivedAt DateTime @default(now())
+}
+
+// The latest platform.member.changed applied per (company, person sub), kept even
+// when the person has no Fleet membership, so a late older event is skipped.
+model PlatformMemberEventMark {
+  companyId  String
+  personSub  String
+  occurredAt DateTime
+  deliveryId String
+  updatedAt  DateTime @default(now()) @updatedAt
+
+  @@id([companyId, personSub])
 }
 
 // A person away on leave approved in Figbloom HR (hr.leave.approved), one
