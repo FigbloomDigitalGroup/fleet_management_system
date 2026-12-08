@@ -15,7 +15,7 @@
 //   stays one. The last owner or full admin of a company is never demoted (logged; the event is still acknowledged).
 // - Fleet's owner role is never touched, and nobody becomes an owner from this event.
 // - Idempotent: a repeated delivery id does nothing, the same state twice changes nothing, and an event older than the
-//   last one applied for that person in that company is skipped, even with no membership (PlatformMemberEventMark), (deliveries can arrive out of order; equal times are ordered by
+//   last one applied for that person in that company is skipped, even with no membership (PlatformMemberEventMark; deliveries can arrive out of order; equal times are ordered by
 //   delivery id). occurred_at is required (400 without it). The delivery is recorded in the same transaction.
 // - A platform company not linked to Fleet, or a person with no Fleet user and nothing to grant: 200, ignored.
 // Unknown fields are ignored.
