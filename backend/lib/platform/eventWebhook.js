@@ -22,9 +22,11 @@
 // platform.module.enabled (ERP PORTAL_CONTRACT.md 11.3; lib/platform/moduleEnabled.js) is handled here too, behind
 // PLATFORM_EVENTS: off, 503 + Retry-After (the platform keeps it); a repeated delivery id, 200 and nothing done again;
 // set up, 200; an event Fleet can never apply (or a lasting refusal from the platform), 4xx; any other failure, 500.
+// platform.member.changed (lib/platform/memberChanged.js) is handled the same way, behind the same PLATFORM_EVENTS.
 import { verifyFigbloomWebhook } from "./signature.js";
 import { hrIntegrationEnabled, platformEventsEnabled } from "./settings.js";
 import { MODULE_ENABLED, EventRejectedError, deliveryApplied, parseModuleEnabled } from "./moduleEnabled.js";
+import { MEMBER_CHANGED, parseMemberChanged } from "./memberChanged.js";
 
 const LOCAL_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -34,7 +36,7 @@ const fail = (res, status, code, error) => res.status(status).json({ error, code
 const ignored = (res, outcome) => res.json({ ok: true, applied: false, ignored: true, outcome });
 const isDay = (v) => typeof v === "string" && DAY.test(v) && !Number.isNaN(Date.parse(`${v}T00:00:00Z`));
 
-export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent, setUpFromPlatform, env = process.env, now = Date.now, log = console }) {
+export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent, setUpFromPlatform, applyMemberChanged, env = process.env, now = Date.now, log = console }) {
   async function moduleEnabled(delivery, body, res) {
     if (!platformEventsEnabled(env)) {
       log.warn(`[platform] ${MODULE_ENABLED} (delivery ${delivery}) arrived before PLATFORM_EVENTS=on; not applied, the platform will retry`);
@@ -61,6 +63,27 @@ export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent
     }
   }
 
+  async function memberChanged(delivery, body, res) {
+    if (!platformEventsEnabled(env)) {
+      log.warn(`[platform] ${MEMBER_CHANGED} (delivery ${delivery}) arrived before PLATFORM_EVENTS=on; not applied, the platform will retry`);
+      res.set("Retry-After", "3600");
+      return fail(res, 503, "events_not_enabled", "Fleet does not apply platform.member.changed yet; deliver it again later");
+    }
+    try {
+      if (await deliveryApplied(db, delivery)) return res.json({ ok: true, applied: false, outcome: "duplicate" });
+      const result = await applyMemberChanged(delivery, parseMemberChanged(body), { db, log });
+      const applied = ["added_admin", "made_admin", "admin_removed"].includes(result.outcome);
+      return res.json({ ok: true, applied, outcome: result.outcome, ...(result.companyId ? { companyId: result.companyId } : {}) });
+    } catch (err) {
+      if (err instanceof EventRejectedError) {
+        log.warn(`[platform] ${MEMBER_CHANGED} delivery ${delivery} rejected: ${err.message}`);
+        return fail(res, err.status, "rejected", err.message);
+      }
+      log.error(`[platform] could not apply ${MEMBER_CHANGED} delivery ${delivery}:`, err?.message || err);
+      return fail(res, 500, "internal_error", "Could not apply the event; try again");
+    }
+  }
+
   return async function receiveEvent(req, res) {
     const secret = env.PLATFORM_WEBHOOK_SECRET;
     if (!secret) {
@@ -83,6 +106,7 @@ export function makeEventWebhookHandler({ db, applyEmployeeLeft, applyLeaveEvent
     const event = body?.event;
     const type = typeof event?.type === "string" ? event.type : req.get("x-figbloom-event");
     if (type === MODULE_ENABLED && setUpFromPlatform) return moduleEnabled(delivery, body, res);
+    if (type === MEMBER_CHANGED && applyMemberChanged) return memberChanged(delivery, body, res);
     if (!HANDLED.has(type)) return res.status(202).json({ ok: true, applied: false, ignored: type ?? null });
 
     if (!hrIntegrationEnabled(env)) {

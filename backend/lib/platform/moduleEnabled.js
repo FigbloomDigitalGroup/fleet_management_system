@@ -132,7 +132,7 @@ export async function orRejected(call) {
 const isUniqueViolation = (err) => err?.code === "P2002" || err?.cause?.code === "23505" || /unique constraint/i.test(err?.message ?? "");
 
 // The Fleet company linked to this platform company, or null.
-async function companyForTenant(db, tenantId) {
+export async function companyForTenant(db, tenantId) {
   const link = await db.platformLink.findFirst({ where: { kind: "tenant", platformId: tenantId }, select: { localId: true } });
   return link?.localId ?? null;
 }
@@ -211,7 +211,7 @@ async function dropUnlinkedCompany(db, companyId, tenantId) {
  * (account.created): an existing account's email may not be verified, and linking on it could hand that Fleet user to
  * whoever made it. -> { user } | { leftOut: reason }
  */
-async function adminUser(tx, admin, account, hashPassword) {
+export async function adminUser(tx, admin, account, hashPassword) {
   const fields = { id: true, fullName: true, email: true };
   const bySub = await tx.user.findUnique({ where: { identitySub: account.sub }, select: fields });
   if (bySub) return { user: { ...bySub, linkedNow: false } };
@@ -247,7 +247,7 @@ async function anyUsable(db, accounts) {
 
 // ---- the "You've been added" emails (outbox kind "added_email", "<user id>:<company id>")
 
-const addedKey = (userId, companyId) => `${userId}:${companyId}`;
+export const addedKey = (userId, companyId) => `${userId}:${companyId}`;
 
 /** One "added_email" outbox row: sent while the person is still an active member there. -> { sent } */
 export async function sendAddedEmailRow(db, row, { notify = sendAddedToFleetEmail } = {}) {
